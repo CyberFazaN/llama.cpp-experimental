@@ -2207,6 +2207,18 @@ static void test_server_slot_sched_paused(testing & t) {
     });
 }
 
+static void test_server_spec_tgt_checkpoint(testing & t) {
+    t.assert_true("FULL requires a checkpoint", server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_FULL, 1, 0));
+    t.assert_true("FULL does not use recurrent capacity", server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_FULL, 1, 4));
+    t.assert_true("PART can remove any draft suffix", !server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_PART, 5, 0));
+    t.assert_true("NO does not support speculative removal", !server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_NO, 5, 0));
+    t.assert_true("empty RS draft with zero capacity", !server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 0, 0));
+    t.assert_true("nonempty RS draft with zero capacity", server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 1, 0));
+    t.assert_true("RS draft below capacity", !server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 3, 4));
+    t.assert_true("RS draft at capacity", !server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 4, 4));
+    t.assert_true("RS draft above capacity", server_spec_tgt_needs_checkpoint(COMMON_CONTEXT_SEQ_RM_TYPE_RS, 5, 4));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2229,6 +2241,7 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
     t.test("server_slot_sched_paused",        test_server_slot_sched_paused);
+    t.test("server_spec_tgt_checkpoint",     test_server_spec_tgt_checkpoint);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("server_queue_deferred_order",     test_server_queue_deferred_order);

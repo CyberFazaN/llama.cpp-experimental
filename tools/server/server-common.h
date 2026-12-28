@@ -457,6 +457,16 @@ json format_response_rerank(
         int top_n);
 
 //
+// speculative decoding
+//
+
+// Recurrent snapshots cover batches with at most n_rs_seq draft tokens plus the current token.
+inline bool server_spec_tgt_needs_checkpoint(common_context_seq_rm_type seq_rm_type, size_t n_draft, uint32_t n_rs_seq) {
+    return seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+           (seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > n_rs_seq);
+}
+
+//
 // stats and metrics
 //
 
