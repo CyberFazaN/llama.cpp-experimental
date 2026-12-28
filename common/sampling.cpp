@@ -560,7 +560,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     };
 }
 
-void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+static void common_sampler_copy_impl(const common_sampler * src, common_sampler * dst, bool copy_rejection_rng) {
     if (!src || !dst || src == dst) {
         return;
     }
@@ -577,9 +577,20 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
-    dst->rng        = src->rng;
     dst->k_first    = src->k_first;
     dst->t_total_us = src->t_total_us;
+
+    if (copy_rejection_rng) {
+        dst->rng = src->rng;
+    }
+}
+
+void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+    common_sampler_copy_impl(src, dst, true);
+}
+
+void common_sampler_restore_for_replay(const common_sampler * src, common_sampler * dst) {
+    common_sampler_copy_impl(src, dst, false);
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
