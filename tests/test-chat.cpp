@@ -9809,6 +9809,43 @@ static void test_raon_prompt() {
     }
 }
 
+static void test_muse_response_format() {
+    auto tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
+    const std::string instruction = "the output must adhere to the following json schema: ";
+    const std::string description = R"("Keep \"quotes\", < |message|> and < image>.")";
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message_user };
+    assert_not_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(), instruction);
+
+    inputs.json_schema = "{}";
+    assert_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(), instruction + "{}");
+
+    inputs.chat_template_kwargs["response_format"] =
+        R"({"type":"json_schema","json_schema":{"schema":{"title":"kwargs schema"}}})";
+    inputs.json_schema = R"({
+        "type":"object","properties":{"shipment":{"type":"object","properties":{
+        "tracking_code":{"type":"string","description":"Keep \"quotes\", <|message|> and <image>."}},
+        "required":["tracking_code"]}},"required":["shipment"]})";
+    const auto rendered = common_chat_templates_apply(tmpls.get(), inputs);
+    const auto prompt   = rendered.prompt.str();
+    assert_contains(prompt, instruction + "{\"type\": \"object\"");
+    assert_contains(prompt, "\"tracking_code\": {\"type\": \"string\", \"description\": " + description);
+    assert_not_contains(prompt, "kwargs schema");
+    assert_ends_with(prompt, "<|start|>assistant");
+
+    inputs.add_generation_prompt = false;
+    inputs.continue_final_message = COMMON_CHAT_CONTINUATION_CONTENT;
+    inputs.messages.push_back(simple_assist_msg(R"({"shipment":)", "Preparing the shipment."));
+    const auto continued = common_chat_templates_apply(tmpls.get(), inputs);
+    assert_contains(continued.prompt.str(), description);
+    assert_equals(std::string("<|start|>assistant to=self<|message|>Preparing the shipment.<|eom|>"
+                              "<|start|>assistant to=user<|message|>{\"shipment\":"), continued.generation_prompt);
+    assert_ends_with(continued.prompt.str(), continued.generation_prompt);
+
+    inputs.json_schema.clear();
+    assert_contains(common_chat_templates_apply(tmpls.get(), inputs).prompt.str(), "kwargs schema");
+}
+
 static void test_prompt_parts() {
     LOG_DBG("%s\n", __func__);
     const std::string tmpl_src =
@@ -10400,6 +10437,7 @@ int main(int argc, char ** argv) {
         test_inkling2_media_blocks();
         test_media_marker_marks();
         test_raon_prompt();
+        test_muse_response_format();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();

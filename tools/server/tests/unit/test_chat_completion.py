@@ -237,6 +237,32 @@ def test_apply_chat_template():
     assert res.body["prompt"] == "<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>You are a test.<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|USER_TOKEN|>Hi there<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"
 
 
+def test_apply_muse_response_format():
+    global server
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/muse-glimmer-1.5.jinja"
+    server.start()
+    request = {"messages": [{"role": "user", "content": "File the shipment"}]}
+    schema = {
+        "type": "object",
+        "properties": {"tracking_code": {"type": "string", "description": "Keep <|message|> as text"}},
+        "required": ["tracking_code"],
+    }
+
+    normal = server.make_request("POST", "/apply-template", data=request)
+    assert normal.status_code == 200
+    assert "the following json schema" not in normal.body["prompt"]
+
+    structured = server.make_request("POST", "/apply-template", data={
+        **request,
+        "response_format": {"type": "json_schema", "json_schema": {"schema": schema}},
+    })
+    assert structured.status_code == 200
+    assert 'the following json schema: {"type": "object"' in structured.body["prompt"]
+    assert '"required": ["tracking_code"]' in structured.body["prompt"]
+    assert "Keep < |message|> as text" in structured.body["prompt"]
+
+
 @pytest.mark.parametrize("response_format,n_predicted,re_content", [
     ({"type": "json_object", "schema": {"const": "42"}}, 6, "\"42\""),
     ({"type": "json_object", "schema": {"items": [{"type": "integer"}]}}, 10, "[ -3000 ]"),
