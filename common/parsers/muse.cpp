@@ -234,8 +234,9 @@ common_chat_params muse_dialect::init(
 
     if (include_grammar) {
         // Every message starts with a recipient header, so the grammar is eager.
-        data.grammar_lazy = false;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+        data.grammar_lazy       = false;
+        data.grammar_is_default = parse_no_call;
+        data.grammar            = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder);
         });
     }

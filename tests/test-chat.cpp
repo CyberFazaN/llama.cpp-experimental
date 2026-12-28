@@ -9919,14 +9919,26 @@ static void test_muse_no_call_grammar() {
         check(final + "<|start|>assistant" + final, false);
     }
 
-    // User grammar is still owned by the caller when no tool call is allowed.
-    inputs.grammar = R"(root ::= "custom")";
-    common_chat_session session(tmpls.get(), nullptr, inputs);
+    const std::string custom = R"(root ::= "custom")";
+    common_chat_session default_session(tmpls.get(), nullptr, inputs);
     common_params_sampling sampling;
-    sampling.grammar = { COMMON_GRAMMAR_TYPE_USER, inputs.grammar };
-    session.apply_sampling(sampling);
-    assert_equals(std::string(), session.grammar());
-    assert_equals(inputs.grammar, common_grammar_value(sampling.grammar));
+    default_session.apply_sampling(sampling);
+    assert_equals(default_session.grammar(), common_grammar_value(sampling.grammar));
+    assert_equals(true, common_grammar_needs_prefill(sampling.grammar));
+    assert_equals(false, sampling.grammar_lazy);
+
+    // The server can apply a startup grammar after creating the chat session.
+    sampling.grammar = { COMMON_GRAMMAR_TYPE_USER, custom };
+    default_session.apply_sampling(sampling);
+    assert_equals(custom, common_grammar_value(sampling.grammar));
+    assert_equals(false, common_grammar_needs_prefill(sampling.grammar));
+    assert_equals(default_session.generation_prompt(), sampling.generation_prompt);
+
+    inputs.grammar = custom;
+    common_chat_session explicit_session(tmpls.get(), nullptr, inputs);
+    explicit_session.apply_sampling(sampling);
+    assert_equals(std::string(), explicit_session.grammar());
+    assert_equals(custom, common_grammar_value(sampling.grammar));
 
     inputs.grammar.clear();
     inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
