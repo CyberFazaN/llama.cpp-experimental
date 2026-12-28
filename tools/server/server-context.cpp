@@ -1210,6 +1210,9 @@ private:
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
 
+    // the independent DFlash2 window to check when the target's reuse depends on retaining position 0
+    int32_t n_swa_dft_reuse = 0;
+
     // slots / clients
     std::vector<server_slot> slots;
 
@@ -1655,6 +1658,9 @@ private:
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
         }
+
+        n_swa_dft_reuse = n_swa_reuse > 0 && model_dft && llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2
+                ? llama_model_n_swa(model_dft) : 0;
 
         // the copy shares the KV cells between 2 slots, and shifting a shared cell would move it for both
         {
@@ -4628,7 +4634,18 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, [&] {
+                                    if (n_swa_dft_reuse == 0) {
+                                        return server_prompt_draft_swa{};
+                                    }
+
+                                    const auto mem_dft = llama_get_memory(ctx_dft);
+                                    return server_prompt_draft_swa {
+                                        n_swa_dft_reuse,
+                                        llama_memory_seq_pos_min(mem_dft, slot.id),
+                                        llama_memory_seq_pos_max(mem_dft, slot.id),
+                                    };
+                                });
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;

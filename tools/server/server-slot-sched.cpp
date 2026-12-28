@@ -17,7 +17,8 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+        const std::function<server_prompt_draft_swa()> & get_draft_swa) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -33,6 +34,25 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
         return res;
     }
 
+    bool needs_draft_checkpoint = false;
+    if (n_swa > 0 && pos_min == 0) {
+        // Position 0 is sufficient even when the target threshold is zero.
+        const auto draft = get_draft_swa ? get_draft_swa() : server_prompt_draft_swa{};
+        if (draft.n_swa == 0) {
+            return res;
+        }
+
+        // A bounded draft can lose its history while the target retains its prefix.
+        const llama_pos draft_begin = std::max(0, pos_eval - draft.n_swa + 1);
+        const llama_pos draft_end   = pos_eval - 1;
+        if (draft_begin > draft_end ||
+                (draft.pos_min >= 0 && draft.pos_min <= draft_begin && draft.pos_max >= draft_end)) {
+            return res;
+        }
+
+        needs_draft_checkpoint = true;
+    }
+
     // search for a context checkpoint
     const auto it = std::find_if(
         checkpoints.rbegin(),
@@ -43,6 +63,9 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_min_thold);
             // workaround for [TAG_CHECKPOINTS_FIX_POS_MIN]
             if (cur.pos_max > res.pos_next) {
+                return false;
+            }
+            if (needs_draft_checkpoint && cur.data_dft.empty()) {
                 return false;
             }
             return cur.pos_min < pos_min_thold || cur.pos_min == 0;

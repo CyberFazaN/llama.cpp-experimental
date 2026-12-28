@@ -16,6 +16,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <iterator>
 #include <random>
 #include <regex>
 #include <string>
@@ -867,9 +869,14 @@ static void test_json_helpers(testing & t) {
 //
 
 static void test_server_prompt_reuse(testing & t) {
-    // 110 text tokens, the position of a token is its index
-    auto make_prompt = [](std::vector<std::array<llama_pos, 2>> checkpoints) {
-        llama_tokens toks(110);
+    struct checkpoint_range {
+        llama_pos pos_min;
+        llama_pos pos_max;
+        bool has_draft = false;
+    };
+
+    auto make_prompt = [](std::initializer_list<checkpoint_range> checkpoints, int32_t n_tokens = 110) {
+        llama_tokens toks(n_tokens);
         for (size_t i = 0; i < toks.size(); i++) {
             toks[i] = 100 + (llama_token) i;
         }
@@ -878,9 +885,12 @@ static void test_server_prompt_reuse(testing & t) {
         res.tokens = server_tokens(toks, false);
         for (const auto & range : checkpoints) {
             auto ckpt = std::make_shared<common_prompt_checkpoint>();
-            ckpt->pos_min  = range[0];
-            ckpt->pos_max  = range[1];
-            ckpt->n_tokens = range[1] + 1;
+            ckpt->pos_min  = range.pos_min;
+            ckpt->pos_max  = range.pos_max;
+            ckpt->n_tokens = range.pos_max + 1;
+            if (range.has_draft) {
+                ckpt->data_dft.push_back(1);
+            }
             res.checkpoints.push_back(std::move(ckpt));
         }
         return res;
@@ -935,6 +945,151 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+    });
+
+    t.test("swa, prompt shorter than n_swa", [&](testing & t) {
+        const auto prompt = make_prompt({{0, 50}});
+
+        auto res = prompt.get_reuse(110, false, 128, 0);
+        t.assert_true("same prompt, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("same prompt, n_past", 110, res.n_past);
+        t.assert_equal("same prompt, pos_next", 110, res.pos_next);
+
+        res = prompt.get_reuse(104, true, 128, 0);
+        t.assert_true("cut at 104, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("cut at 104, n_past", 104, res.n_past);
+        t.assert_equal("cut at 104, pos_next", 104, res.pos_next);
+    });
+
+    t.test("swa window boundaries", [&](testing & t) {
+        constexpr int32_t window = 128;
+        const auto prompt = make_prompt({}, window + 1);
+
+        for (const int32_t n_prefix : {1, window - 2, window - 1, window, window + 1}) {
+            for (const bool has_new_tokens : {false, true}) {
+                const std::string name = std::to_string(n_prefix) + (has_new_tokens ? " extended" : " identical");
+                const llama_pos pos_eval = n_prefix - (has_new_tokens ? 0 : 1);
+                const llama_pos earliest = std::max(0, pos_eval - window + 1);
+
+                auto res = prompt.get_reuse(n_prefix, has_new_tokens, window, 0);
+                t.assert_true(name + " origin, no checkpoint", res.ckpt == nullptr);
+                t.assert_equal(name + " origin, n_past", n_prefix, res.n_past);
+                t.assert_equal(name + " origin, pos_next", n_prefix, res.pos_next);
+
+                res = prompt.get_reuse(n_prefix, has_new_tokens, window, earliest);
+                t.assert_true(name + " earliest, no checkpoint", res.ckpt == nullptr);
+                t.assert_equal(name + " earliest, n_past", n_prefix, res.n_past);
+                t.assert_equal(name + " earliest, pos_next", n_prefix, res.pos_next);
+
+                res = prompt.get_reuse(n_prefix, has_new_tokens, window, earliest + 1);
+                t.assert_true(name + " too late, no checkpoint", res.ckpt == nullptr);
+                t.assert_equal(name + " too late, n_past", 0, res.n_past);
+                t.assert_equal(name + " too late, pos_next", 0, res.pos_next);
+            }
+        }
+    });
+
+    t.test("paired swa history", [&](testing & t) {
+        const auto prompt = make_prompt({{0, 35, true}, {0, 50, true}, {0, 103}, {0, 109, true}});
+
+        auto res = prompt.get_reuse(104, true, 128, 0, [] { return server_prompt_draft_swa{8, 97, 103}; });
+        t.assert_true("smaller draft window covers cut, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("smaller draft window covers cut, n_past", 104, res.n_past);
+        t.assert_equal("smaller draft window covers cut, pos_next", 104, res.pos_next);
+
+        const std::initializer_list<server_prompt_draft_swa> missing_history = {
+            {8, 98, 109},    // start of the draft window was lost
+            {8, 97, 102},    // draft ends before the cut
+            {128, 1, 109},   // target origin survived but draft origin was lost
+            {128, -1, -1},   // no draft memory for this slot
+        };
+        for (const auto & draft : missing_history) {
+            const std::string name = "draft [" + std::to_string(draft.pos_min) + ", " + std::to_string(draft.pos_max) + "]";
+            res = prompt.get_reuse(104, true, 128, 0, [&] { return draft; });
+            t.assert_true(name + ", best earlier paired checkpoint", res.ckpt == *std::next(prompt.checkpoints.begin()));
+            t.assert_equal(name + ", n_past", 50, res.n_past);
+            t.assert_equal(name + ", pos_next", 50, res.pos_next);
+        }
+
+        const auto target_only = make_prompt({{0, 50}});
+        auto missing_draft = [] { return server_prompt_draft_swa{128, -1, -1}; };
+        res = target_only.get_reuse(104, true, 128, 0, missing_draft);
+        t.assert_true("empty draft and no paired checkpoint", res.ckpt == nullptr);
+        t.assert_equal("empty draft and no paired checkpoint, n_past", 0, res.n_past);
+        t.assert_equal("empty draft and no paired checkpoint, pos_next", 0, res.pos_next);
+
+        res = target_only.get_reuse(1, false, 128, 0, missing_draft);
+        t.assert_true("first token has no draft history to preserve", res.ckpt == nullptr);
+        t.assert_equal("first token, n_past", 1, res.n_past);
+        t.assert_equal("first token, pos_next", 1, res.pos_next);
+
+        res = target_only.get_reuse(1, true, 128, 0, missing_draft);
+        t.assert_true("extension needs draft position zero", res.ckpt == nullptr);
+        t.assert_equal("extension with missing draft, n_past", 0, res.n_past);
+
+        res = target_only.get_reuse(104, true, 128, 0, [] { return server_prompt_draft_swa{1, -1, -1}; });
+        t.assert_true("unit draft window has no history to preserve", res.ckpt == nullptr);
+        t.assert_equal("unit draft window, n_past", 104, res.n_past);
+    });
+
+    t.test("swa origin eligibility leaves other paths intact", [&](testing & t) {
+        const auto prompt = make_prompt({{0, 50}});
+        int draft_checks = 0;
+        auto missing_draft = [&] {
+            ++draft_checks;
+            return server_prompt_draft_swa{128, -1, -1};
+        };
+
+        auto res = prompt.get_reuse(104, true, 8, 0, missing_draft);
+        t.assert_true("ordinary live reuse", res.ckpt == nullptr);
+        t.assert_equal("ordinary live reuse, n_past", 104, res.n_past);
+
+        res = prompt.get_reuse(104, true, 128, 1, missing_draft);
+        t.assert_true("evicted target origin uses checkpoint", res.ckpt == prompt.checkpoints.front());
+        t.assert_equal("evicted target origin, n_past", 50, res.n_past);
+
+        res = prompt.get_reuse(1, false, 0, 0, missing_draft);
+        t.assert_true("zero-window state at replay position is unusable", res.ckpt == nullptr);
+        t.assert_equal("zero-window state at replay position, n_past", 0, res.n_past);
+
+        res = prompt.get_reuse(104, true, 0, INT32_MAX, missing_draft);
+        t.assert_true("exact donor still requires checkpoint", res.ckpt == prompt.checkpoints.front());
+        t.assert_equal("exact donor, n_past", 50, res.n_past);
+        t.assert_equal("exact donor, pos_next", 50, res.pos_next);
+        t.assert_equal("draft inspected only for the new path", 0, draft_checks);
+    });
+
+    t.test("swa reuse uses media positions", [](testing & t) {
+        mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+        server_prompt prompt;
+        prompt.tokens = server_tokens(llama_tokens(10, 100), true);
+        prompt.tokens.push_back(chunks[1]);
+        prompt.tokens.push_back(101);
+
+        const int32_t n_prefix = prompt.n_tokens();
+        t.assert_equal("media prefix tokens", 27, n_prefix);
+        t.assert_equal("media prefix positions", 15, prompt.tokens.pos_next());
+
+        auto draft = [] { return server_prompt_draft_swa{32, 0, 13}; };
+        auto res = prompt.get_reuse(n_prefix, false, 24, 0, draft);
+        t.assert_true("identical media prefix, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("identical media prefix, n_past", 27, res.n_past);
+        t.assert_equal("identical media prefix, pos_next", 15, res.pos_next);
+
+        res = prompt.get_reuse(n_prefix, true, 24, 0, draft);
+        t.assert_true("media extension has no eligible checkpoint", res.ckpt == nullptr);
+        t.assert_equal("media extension is missing draft position 14", 0, res.n_past);
+
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->pos_min  = 0;
+        ckpt->pos_max  = 14;
+        ckpt->n_tokens = n_prefix;
+        prompt.checkpoints.push_back(ckpt);
+
+        res = prompt.get_reuse(n_prefix, true, 24, 1);
+        t.assert_true("evicted media origin falls back to checkpoint", res.ckpt == ckpt);
+        t.assert_equal("checkpoint preserves the whole image", 26, res.n_past);
+        t.assert_equal("checkpoint resumes at its position", 14, res.pos_next);
     });
 }
 

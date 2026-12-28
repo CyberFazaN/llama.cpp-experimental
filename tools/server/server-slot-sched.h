@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -19,6 +20,12 @@ struct server_prompt_reuse {
 
     // restore this checkpoint first, nullptr when the live state is used as it is
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
+};
+
+struct server_prompt_draft_swa {
+    int32_t   n_swa   = 0;
+    llama_pos pos_min = -1;
+    llama_pos pos_max = -1;
 };
 
 struct server_prompt {
@@ -64,8 +71,10 @@ struct server_prompt {
     // has_new_tokens: the new prompt is longer than n_prefix
     // n_swa: 0 if a state must end right before the next token (no SWA, or recurrent)
     // pos_min: min position of the live state
+    // get_draft_swa: queried only if reuse depends on the target retaining position 0; n_swa == 0 if there is no bounded draft
     // n_past == 0 without a checkpoint means that nothing can be reused
-    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
+    server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min,
+            const std::function<server_prompt_draft_swa()> & get_draft_swa = {}) const;
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
 };
