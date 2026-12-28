@@ -641,6 +641,13 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 // server_prompt_cache
 //
 
+bool server_prompt_cache_state::matches_text_prompt(const server_prompt & other, bool has_draft) const {
+    const bool has_draft_state = !data.drft.empty();
+    return !data.main.empty() && has_draft_state == has_draft &&
+        prompt.tokens.n_media() == 0 && other.tokens.n_media() == 0 && prompt.n_tokens() == other.n_tokens() &&
+        prompt.tokens.get_common_prefix(other.tokens) == other.n_tokens() && are_lora_equal(prompt.lora, other.lora);
+}
+
 size_t server_prompt_cache::size() const {
     size_t res = 0;
 
@@ -879,7 +886,7 @@ server_prompt_cache::load_result server_prompt_cache::load(server_prompt & promp
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
             if (n == 0 || n != size) {
-                SRV_ERR("failed to restore state with size %zu\n", size);
+                SRV_ERR("failed to restore target state with size %zu\n", size);
 
                 return {load_result::failed, &*it_best, from_disk};
             }
@@ -892,7 +899,7 @@ server_prompt_cache::load_result server_prompt_cache::load(server_prompt & promp
                 const size_t size = data.size();
                 const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), size, id_slot, 0);
                 if (n != size) {
-                    SRV_WRN("failed to restore state with size %zu\n", size);
+                    SRV_WRN("failed to restore draft state with size %zu\n", size);
 
                     return {load_result::failed, &*it_best, from_disk};
                 }

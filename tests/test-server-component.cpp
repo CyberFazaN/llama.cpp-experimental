@@ -297,6 +297,40 @@ static void test_server_prompt_cache(testing & t) {
         t.assert_true("destination unchanged", prompt.tokens.get_tokens() == b.tokens.get_tokens());
         t.assert_true("incompatible source dropped", cache.states.empty());
     });
+
+    t.test("clear displaced state", [&](testing & t) {
+        auto prompt = longer.clone();
+        prompt.lora.resize(1);
+        prompt.lora.front().scale = 0.5f;
+        prompt.n_system = 20;
+        prompt.last_user_pos = 30;
+        prompt.last_user_end = 40;
+        prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>());
+
+        prompt.clear_state();
+        t.assert_true("old tokens and checkpoints dropped", prompt.tokens.empty() && prompt.checkpoints.empty());
+        t.assert_equal("assigned adapter retained", 0.5f, prompt.lora.front().scale);
+        t.assert_equal("system boundary retained", 20, prompt.n_system);
+        t.assert_equal("last user start retained", 30, prompt.last_user_pos);
+        t.assert_equal("last user end retained", 40, prompt.last_user_end);
+    });
+
+    t.test("exact displaced snapshot", [&](testing & t) {
+        server_prompt_cache_state source{a.clone(), {{1}, {2}}};
+        t.assert_true("exact prompt and paired state", source.matches_text_prompt(a, true));
+        t.assert_true("different prompt", !source.matches_text_prompt(b, true));
+        t.assert_true("longer prompt", !source.matches_text_prompt(longer, true));
+        t.assert_true("draft presence required to match", !source.matches_text_prompt(a, false));
+
+        auto prompt = a.clone();
+        source.prompt.lora.resize(1);
+        prompt.lora.resize(1);
+        source.prompt.lora.front().scale = 0.5f;
+        prompt.lora.front().scale = 0.7f;
+        t.assert_true("different adapter scale", !source.matches_text_prompt(prompt, true));
+        prompt.lora.front().scale = 0.5f;
+        t.assert_true("same adapter scale", source.matches_text_prompt(prompt, true));
+    });
 }
 
 //

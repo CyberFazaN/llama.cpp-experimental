@@ -37,9 +37,13 @@ struct server_prompt {
     int32_t last_user_pos = -1;
     int32_t last_user_end = -1;
 
-    void clear() {
+    void clear_state() {
         tokens.clear();
         checkpoints.clear();
+    }
+
+    void clear() {
+        clear_state();
         n_system = -1;
         last_user_pos = -1;
         last_user_end = -1;
@@ -82,6 +86,8 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
+
+    bool matches_text_prompt(const server_prompt & other, bool has_draft) const;
 
     size_t size() const {
         size_t res = data.size();
