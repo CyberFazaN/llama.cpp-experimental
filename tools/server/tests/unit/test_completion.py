@@ -750,8 +750,10 @@ def test_completion_checkpoint_after_unrelated_prompt():
     global server
     server = ServerPreset.tinygemma3()
     server.n_slots = 1
+    server.n_ubatch = 16
     server.cache_ram = 0
     server.temperature = 0.0
+    server.override_kv = "gemma3.attention.sliding_window=int:32"
     server.start()
 
     def tokenize(content):
@@ -774,7 +776,8 @@ def test_completion_checkpoint_after_unrelated_prompt():
 
     # 5 tokens: the checkpoint 4 tokens before the end of the prompt holds only its first token
     top_logprobs(tokenize("The quick brown fox jumps over the lazy dog")[:5], True)
-    top_logprobs(tokens[:1], True)
+    # Fill the 256-cell padded SWA cache to evict the live prefix before cutting to position 2.
+    top_logprobs(tokens + tokens[-1:] * 256, True)
     actual = top_logprobs(tokens[:2], True)
 
     assert [tid for tid, _ in actual] == [tid for tid, _ in expected]
@@ -792,6 +795,7 @@ def test_completion_checkpoint_kept_after_restore():
     server.n_ubatch = 16
     server.cache_ram = 0
     server.temperature = 0.0
+    server.override_kv = "gemma3.attention.sliding_window=int:32"
     server.start()
 
     def tokenize(content):
@@ -817,11 +821,12 @@ def test_completion_checkpoint_kept_after_restore():
 
     # 4 tokens: the checkpoint 4 tokens before the end of the prompt holds exactly the prefix
     cache_n(prefix + suffixes[0][:4])
+    cache_n(prefix + suffixes[0] + suffixes[0][-1:] * 256)
 
-    # suffixes longer than n_ubatch + 4: no new checkpoint within the prefix, only the restored one can be reused
+    # Each divergent tail wraps the 256-cell SWA cache, leaving the early checkpoint as the only reusable state.
     for suffix in suffixes[1:]:
         assert len(suffix) > server.n_ubatch + 4
-        assert cache_n(prefix + suffix) == len(prefix) - 1
+        assert cache_n(prefix + suffix + suffix[-1:] * 256) == len(prefix) - 1
 
 
 # hybrid model with SWA: a checkpoint or a state right before the new tokens must be reused, even if it is less than n_swa tokens away
