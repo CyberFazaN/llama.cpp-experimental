@@ -82,7 +82,8 @@ common_chat_params muse_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
-    const bool include_grammar = has_response_format || may_call_tools;
+    const bool parse_no_call   = !has_response_format && !may_call_tools && extract_reasoning;
+    const bool include_grammar = has_response_format || may_call_tools || (parse_no_call && inputs.grammar.empty());
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
@@ -90,23 +91,26 @@ common_chat_params muse_dialect::init(
         auto eom         = p.token("<|eom|>");
         auto start       = p.rule("start", start_token + p.literal("assistant"));
 
-        if (!extract_reasoning && !include_grammar) {
+        if (!has_response_format && !may_call_tools && !extract_reasoning) {
             return start + p.content(p.rest());
         }
 
+        auto eot         = p.token("<|eot|>");
+        auto turn_end    = eom | eot;
+        auto turn_body   = p.until(parse_no_call ? turn_end | start_token | message : eom);
         if (extract_reasoning) {
-            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
+            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(turn_body) + eom);
         } else {
-            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
+            p.rule("analysis", p.literal(" to=self") + message + p.content(turn_body) + eom);
         }
         auto analysis = p.ref("analysis");
 
-        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(turn_body) + eom);
 
         auto aside = p.rule("aside", analysis | preamble);
 
         auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
+        auto final_msg  = p.rule("final", recipient + message + p.content(turn_body));
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
@@ -189,12 +193,15 @@ common_chat_params muse_dialect::init(
             return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
+        const char * strict_rule = "no-call-turn";
+        auto strict = p.rule(strict_rule, p.optional(start + analysis) + start + final_msg);
+        auto history = p.zero_or_more(start + aside) + start + final_msg;
+        // Keep the strict rule reachable for GBNF while accepting historical asides in PEG.
+        return p.gbnf((strict | history) + p.optional(turn_end) + p.end(), strict_rule);
     });
 
     if (include_grammar) {
-        // Every message starts with a recipient header, so the grammar is not lazy.
-        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
+        // Every message starts with a recipient header, so the grammar is eager.
         data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder);

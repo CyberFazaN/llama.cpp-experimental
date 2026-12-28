@@ -1172,6 +1172,7 @@ struct peg_test_case {
     bool                         is_partial            = false;
     bool                         expect_reconstruction = false;
     bool                         expect_grammar        = false;
+    bool                         reject_grammar        = false;
     std::vector<std::string>     expect_rules;
 };
 
@@ -1254,7 +1255,7 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     }
 
     if (tc.expect_grammar && session.grammar().empty()) {
-        throw std::runtime_error("expected a grammar constraining the tool calls, but none was produced");
+        throw std::runtime_error("expected a grammar, but none was produced");
     }
 
     common_chat_msg msg_accum;
@@ -1508,7 +1509,10 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
             auto full_tokens = fake_tokenize(specials, gen_prompt);
             full_tokens.insert(full_tokens.end(), input_tokens.begin(), input_tokens.end());
             auto result = match_string_detailed(fake_tokens_from(full_tokens, constrain_from), grammar.get());
-            if (!result.success) {
+            if (tc.reject_grammar && result.success) {
+                throw std::runtime_error("Grammar accepted excluded input: " + full_input);
+            }
+            if (!tc.reject_grammar && !result.success) {
                 std::string error_msg;
                 if (result.incomplete) {
                     error_msg =
@@ -1716,6 +1720,12 @@ class peg_test_builder {
 
     peg_test_builder & expect_grammar() {
         tc_.expect_grammar = true;
+        return *this;
+    }
+
+    peg_test_builder & expect_grammar_rejection() {
+        tc_.expect_grammar = true;
+        tc_.reject_grammar = true;
         return *this;
     }
 
@@ -7977,6 +7987,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                  "<|start|>assistant to=user<|message|>Done!")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_content("Hello, world!\nWhat's up?Done!")
+            .expect_grammar_rejection()
             .run();
 
         // Commentary announces the work, then the tool call follows in the same generation
@@ -7996,6 +8007,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_reasoning("Thinking.")
             .expect_content("Working on it.Hello!")
+            .expect_grammar_rejection()
             .run();
 
         // Structured output, straight to the final answer
@@ -8039,6 +8051,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                  "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect(message_assist_thoughts)
+            .expect_grammar()
+            .run();
+
+        tst.test(" to=self<|message|>First.<|eom|>"
+                 "<|start|>assistant to=self<|message|>Second.<|eom|>"
+                 "<|start|>assistant<|message|>Done!")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("First.Second.")
+            .expect_content("Done!")
+            .expect_grammar_rejection()
             .run();
 
         // Commentary announces the work, then the tool call follows in the same generation
@@ -9809,6 +9831,84 @@ static void test_raon_prompt() {
     }
 }
 
+static void test_muse_no_call_grammar() {
+    auto tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
+    common_peg_tokens specials;
+    llama_token id = FAKE_TEXT_TOKEN + 1;
+    for (const std::string piece : { "<|start|>", "<|message|>", "<|eom|>", "<|eot|>" }) {
+        specials.ids.emplace(piece, id);
+        specials.tokens.emplace(id++, common_peg_token{ piece, LLAMA_TOKEN_ATTR_CONTROL });
+    }
+    common_chat_templates_set_specials(tmpls.get(), specials);
+
+    auto tool_result = common_chat_msg{};
+    tool_result.role = "tool";
+    tool_result.content = "Result.";
+    tool_result.tool_call_id = "prior-call";
+
+    common_chat_templates_inputs inputs;
+    inputs.messages = {
+        message_user, simple_assist_msg("", "", "special_function", R"({"arg1":1})", "prior-call"),
+        tool_result, message_user,
+    };
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+    const std::string next = "<|eom|><|start|>assistant";
+    const std::string self = " to=self<|message|>Thinking." + next;
+    const std::string commentary = " to=commentary<|message|>Working." + next;
+    const std::string final = " to=user<|message|>Done.";
+    const std::string bare_final = "<|message|>Done.";
+    for (bool list_tool : { false, true }) {
+        if (list_tool) {
+            inputs.tools = { special_function_tool };
+        }
+        const auto applied = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_equals(false, applied.grammar_lazy);
+        assert_contains(applied.prompt.str(), "assistant to=special_function<|message|><atem:function_calls>");
+        assert_contains(applied.grammar, "root ::= no-call-turn");
+        assert_contains(applied.grammar, "no-call-turn ::=");
+        auto check = [&](const std::string & output, bool allowed) {
+            auto grammar = build_grammar(applied.grammar);
+            if (!grammar) {
+                throw std::runtime_error("Failed to build Muse no-call grammar: " + applied.grammar);
+            }
+            const auto match = match_string_detailed(fake_tokenize(specials, applied.generation_prompt + output),
+                                                     grammar.get());
+            if (match.success != allowed) {
+                throw std::runtime_error("Unexpected Muse no-call grammar result for: " + output);
+            }
+        };
+        check(final, true);
+        check(bare_final, true);
+        check(self + final, true);
+        check(self, false);
+        check(self + self + final, false);
+        check(commentary + commentary + final, false);
+        check(" to=special_function<|message|>Old recipient.", false);
+        check(" to=unlisted<|message|>Unknown recipient.", false);
+        check(final + next + final, false);
+        check(final + "<|start|>assistant" + final, false);
+    }
+
+    // User grammar is still owned by the caller when no tool call is allowed.
+    inputs.grammar = R"(root ::= "custom")";
+    common_chat_session session(tmpls.get(), nullptr, inputs);
+    common_params_sampling sampling;
+    sampling.grammar = { COMMON_GRAMMAR_TYPE_USER, inputs.grammar };
+    session.apply_sampling(sampling);
+    assert_equals(std::string(), session.grammar());
+    assert_equals(inputs.grammar, common_grammar_value(sampling.grammar));
+
+    inputs.grammar.clear();
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+    assert_equals(std::string(), common_chat_templates_apply(tmpls.get(), inputs).grammar);
+
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.force_pure_content = true;
+    assert_equals(std::string(), common_chat_templates_apply(tmpls.get(), inputs).grammar);
+}
+
 static void test_muse_response_format() {
     auto tmpls = read_templates("models/templates/muse-glimmer-1.5.jinja");
     const std::string instruction = "the output must adhere to the following json schema: ";
@@ -10437,6 +10537,7 @@ int main(int argc, char ** argv) {
         test_inkling2_media_blocks();
         test_media_marker_marks();
         test_raon_prompt();
+        test_muse_no_call_grammar();
         test_muse_response_format();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
