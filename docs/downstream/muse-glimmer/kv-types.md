@@ -1,0 +1,36 @@
+# Independent sliding-window KV cache types
+
+Use `-ctks` or `--cache-type-k-swa` to select the key type for layers with separate sliding-window attention (SWA) storage. Use `-ctvs` or `--cache-type-v-swa` for their value type. Each omitted option inherits its own final base type from `-ctk` or `-ctv`. For example, `-ctk q4_1 -ctv q4_1 -ctks f16 -ctvs f16` requests Q4_1 for the full-attention layers and F16 for the window layers. The usual option parser honors `LLAMA_ARG_CACHE_TYPE_K_SWA` and `LLAMA_ARG_CACHE_TYPE_V_SWA`.
+
+The draft uses `--spec-draft-type-k-swa` and `--spec-draft-type-v-swa` with `LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K_SWA` and `LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V_SWA`. Each inherits from its corresponding draft base type. DFlash can share target features and compute buffers while keeping independent cache storage. A physically shared cache requires matching pairs and compatible storage when either owner or borrower uses different types for the two groups.
+
+The experimental `llama_context_params` fields `type_k_swa` and `type_v_swa` are appended after `ctx_other`. Initialize this structure with `llama_context_default_params()` so each field starts at `GGML_TYPE_COUNT` for inheritance. F32 is a valid explicit choice. Recompile all callers and regenerate language bindings before using this by-value C ABI with the downstream library.
+
+## Implementation
+
+- Factory branches identify active cache groups with the same model filters they use to allocate storage. The library warns once per context when explicit overrides have no separate SWA storage. The resolved pairs also go through fit, allocation without weight data, and the flash-attention fallback that recreates memory with transposed V.
+- The active cache types govern quantization, FP8 scaling, flash attention, and head or row alignment. Standalone MLA groups require matching K and V. DeepSeek V4 and GLM Loop require compatible types where their graphs concatenate cache tensors directly. V4.1 keeps its existing casts and its base type for compressed storage. Each group reports its cell count and effective pair.
+- Reserve-time graph checks cover cache writes, attention, copies, conversions, and rotations. They check preallocated output buffers before scheduling, then inspect assigned operations. The CPU backend exposes its stricter cache kernel checks through the existing dynamic registry. Indexed attention can fall back to dense attention through the existing probe. Available kernels and device placement still depend on the build and actual graph.
+- Existing cache allocation accounting and layout-only state serialization distinguish the two groups. Their concrete types, row layouts, and rotations participate in sequence state compatibility.
+
+## Source record
+
+The implementation branch is `muse/kv-types` with no package dependencies. The baseline is [ggml-org/llama.cpp 6a1e889f728c662bff50916d71152465b059c69f](https://github.com/ggml-org/llama.cpp/commit/6a1e889f728c662bff50916d71152465b059c69f). SHA-256 fingerprints below identify the source review's unified diffs.
+
+| Reference | Source base and head | Diff SHA-256 |
+| --- | --- | --- |
+| [#35154](https://github.com/ggml-org/llama.cpp/pull/35154) | `58a8fd55dbbee90e06ab1d99aa3dbf4b729310ae` / `e09483ccbf39153b8b8825586cb5d0bf7006d7dc` | `e9289b4fac2dffc718e434d37eec70aba09ecfeb91b28e72cba31a8a55dd42f9` |
+| [#32240](https://github.com/ggml-org/llama.cpp/pull/32240) | `f505c30b92b5579e00532c9e75baa3aa74b70432` / `2fa2d5775adbce8673eb3c9fe9abba6b5bee4a4b` | `acef6b11b9766a2aa1d5a43d4eaf38f27d1b358335ed0b8ec4b60e679e13c914` |
+| [#35442](https://github.com/ggml-org/llama.cpp/pull/35442) | `5e6424ef90123734b8e31f952c86c5ff0b709900` / `b19841f52563cb7e0819b4727443f41c3f6b5af1` | `1752d01fee93a0b1d2d11a58504cf79ba43381ff0e6c81238f95a569c3cf9c92` |
+
+- Ali Sol and Pascal developed the typed cache constructor flow in #35154, submitted by ruanslv. Its review discussed the Windows header dependency, factory-based detection, which flags can be ignored, and a mixed-cache trial. The downstream flow adds independent draft parameters, per-group validation, and checks against the current graph and cache factory. [0823873f465a2b963d3f8f9c4000032e6ca449be](https://github.com/ggml-org/llama.cpp/commit/0823873f465a2b963d3f8f9c4000032e6ca449be), [2ab119e54f7381646563b33b2c1547523f5c3cb4](https://github.com/ggml-org/llama.cpp/commit/2ab119e54f7381646563b33b2c1547523f5c3cb4), [e09483ccbf39153b8b8825586cb5d0bf7006d7dc](https://github.com/ggml-org/llama.cpp/commit/e09483ccbf39153b8b8825586cb5d0bf7006d7dc)
+- PranavUttarkar's #32240 informed the one-sided inheritance tests, direct diffusion caller update, and the early error for a V4 pair that would fail during graph construction. Its discussion also links to #35154. [676bc78daf655d533051c85fe670719edfdd3aef](https://github.com/ggml-org/llama.cpp/commit/676bc78daf655d533051c85fe670719edfdd3aef), [2ffd13a37db259f2a230720ff5d0048fca5658d8](https://github.com/ggml-org/llama.cpp/commit/2ffd13a37db259f2a230720ff5d0048fca5658d8), [a0a8bc7451471ddfd78c4b78f760311e86e4cc9e](https://github.com/ggml-org/llama.cpp/commit/a0a8bc7451471ddfd78c4b78f760311e86e4cc9e), [deaaf7f5ca45d8cf32990638c14a07c5a8eba30b](https://github.com/ggml-org/llama.cpp/commit/deaaf7f5ca45d8cf32990638c14a07c5a8eba30b), [305654eb7807be35ffc7b707c2e6d2c7770b2357](https://github.com/ggml-org/llama.cpp/commit/305654eb7807be35ffc7b707c2e6d2c7770b2357), [2fa2d5775adbce8673eb3c9fe9abba6b5bee4a4b](https://github.com/ggml-org/llama.cpp/commit/2fa2d5775adbce8673eb3c9fe9abba6b5bee4a4b)
+- Glimmer RDNA4 Engineer's #35442, submitted by PavelStoyan0v, supplied the short aliases and logging idea. The downstream flags use per-context parameters so fit, target, and draft never share mutable settings in the process environment. [b19841f52563cb7e0819b4727443f41c3f6b5af1](https://github.com/ggml-org/llama.cpp/commit/b19841f52563cb7e0819b4727443f41c3f6b5af1)
+
+## Verification and retirement
+
+The existing argument, KV cache, and model-backed context targets register the downstream regression coverage. The tests cover parser precedence and draft isolation, actual per-layer storage and sizing, invalid combinations, storage lifetime and ownership, state compatibility, CPU flash-attention modes, and paired fit. The model-backed case runs on Muse Glimmer or Gemma 3 with separate SWA. Shared-cache tests use synthetic layers. A real paired DFlash2 forward pass and device-specific kernel coverage still require native qualification.
+
+Source checks covered constructor call sites, the context ABI and factory defaults, fit and draft conversion, scheduler reservation, and the three pinned source fingerprints. The downstream tests, builds, and runtime measurements remain unrun during source review. No memory savings or supported device combinations are claimed from this review.
+
+Retire the package once an upstream revision provides independent effective pairs through context, draft, fit, graph validation, and serialization. Verify the argument and per-layer storage tests, isolation and state round trips, and compatible CPU and GPU prompt/decode cases against that revision. Keep any CLI alias delta until the migration is documented.
