@@ -147,6 +147,10 @@ void llama_model_deepseek32::load_arch_tensors(llama_model_loader & ml) {
 }
 
 llama_memory_i * llama_model_deepseek32::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.swa_layout) {
+        return nullptr;
+    }
+
     if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0) {
         // The NextN/MTP draft head runs dense MLA (no DSA indexer), so the
         // MTP context uses a plain attention KV cache holding only the

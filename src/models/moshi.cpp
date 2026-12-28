@@ -48,6 +48,10 @@ void llama_model_moshi::load_arch_tensors(llama_model_loader & ml) {
 }
 
 llama_memory_i * llama_model_moshi::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.swa_layout) {
+        return nullptr;
+    }
+
     // every layer attends to the same sliding window: one cache that masks it, the cells past the window are reused
     return new llama_kv_cache(
             *this,

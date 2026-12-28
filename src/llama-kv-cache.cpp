@@ -260,6 +260,14 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
+        if (has_v && v_trans && ggml_is_quantized(type_v)) {
+            throw std::runtime_error(format("layer %u cannot use a transposed %s V cache", il, ggml_type_name(type_v)));
+        }
+        if (n_embd_k_gqa % ggml_blck_size(type_k) != 0 || (has_v && n_embd_v_gqa % ggml_blck_size(type_v) != 0)) {
+            throw std::runtime_error(format("layer %u KV row widths %u/%u are incompatible with cache types %s/%s",
+                    il, n_embd_k_gqa, n_embd_v_gqa, ggml_type_name(type_k), ggml_type_name(type_v)));
+        }
+
         ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
@@ -1434,6 +1442,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

@@ -3108,8 +3108,29 @@ ggml_tensor * llama_model::get_rope_factors(const llama_cparams & cparams, int i
     return layers[il].rope_short;
 }
 
+bool llama_model::describe_swa_cache(const llama_memory_params & params, const llama_memory_i::layer_filter_cb & filter,
+        bool base_aux, bool concatenate) const {
+    auto * layout = params.swa_layout;
+    if (!layout) {
+        return false;
+    }
+
+    layout->base_aux = base_aux;
+    layout->concatenate = concatenate;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        if (hparams.has_kv(il) && (!filter || filter(il))) {
+            (hparams.is_swa(il) ? layout->swa : layout->base).push_back(il);
+        }
+    }
+
+    return true;
+}
+
 llama_memory_i * llama_model::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
     if (llm_arch_is_recurrent(arch)) {
+        if (params.swa_layout) {
+            return nullptr;
+        }
         return new llama_memory_recurrent(
                 *this,
                 params.no_alloc,
@@ -3130,12 +3151,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+        if (!layers.attn) {
+            layers.attn = [this](int32_t il) { return !hparams.is_recr(il); };
+        }
+        if (describe_swa_cache(params, layers.attn)) {
+            return nullptr;
+        }
+
         // Use hybrid-iswa for hybrid models with SWA
         return new llama_memory_hybrid_iswa(
             /* model             */ *this,
             /* no_alloc          */ params.no_alloc,
             /* attn_type_k       */ params.type_k,
             /* attn_type_v       */ params.type_v,
+            /* attn_type_k_swa   */ params.type_k_swa,
+            /* attn_type_v_swa   */ params.type_v_swa,
             /* attn_v_trans      */ !cparams.flash_attn,
             /* attn_swa_full     */ params.swa_full,
             /* attn_kv_size      */ cparams.n_ctx_seq,
@@ -3149,6 +3179,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* unified           */ cparams.kv_unified,
             /* filter_attn       */ std::move(layers.attn),
             /* filter_recr       */ std::move(layers.recr));
+    }
+
+    if (params.swa_layout) {
+        return nullptr;
     }
 
     if (layers.use_idx) {
@@ -3223,6 +3257,9 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+        if (describe_swa_cache(params, filter)) {
+            return nullptr;
+        }
         GGML_ASSERT(hparams.is_swa_any());
 
         return new llama_kv_cache_iswa(
@@ -3230,6 +3267,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 params.no_alloc,
                 params.type_k,
                 params.type_v,
+                params.type_k_swa,
+                params.type_v_swa,
                 !cparams.flash_attn,
                 cparams.offload_kqv,
                 params.swa_full,
@@ -3243,6 +3282,9 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share);
     }
 
+    if (params.swa_layout) {
+        return nullptr;
+    }
     GGML_ASSERT(!hparams.is_swa_any());
 
     return new llama_kv_cache(

@@ -183,11 +183,17 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
             return il >= (int32_t) hparams.n_layer();
         };
 
+        if (describe_swa_cache(params, filter_mtp)) {
+            return nullptr;
+        }
+
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
                 params.type_k,
                 params.type_v,
+                params.type_k_swa,
+                params.type_v_swa,
                 !cparams.flash_attn,
                 cparams.offload_kqv,
                 params.swa_full,
@@ -201,11 +207,21 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 nullptr);
     }
 
+    if (params.swa_layout) {
+        // The compressed caches still use the base pair.
+        const bool compressed = std::any_of(hparams.dsv4_compress_ratios.begin(),
+                hparams.dsv4_compress_ratios.begin() + hparams.n_layer(), [](uint32_t ratio) { return ratio != 0; });
+        describe_swa_cache(params, nullptr, compressed, compressed && arch == LLM_ARCH_DEEPSEEK4);
+        return nullptr;
+    }
+
     return new llama_kv_cache_dsv4(
             *this,
             params.no_alloc,
             params.type_k,
             params.type_v,
+            params.type_k_swa,
+            params.type_v_swa,
             !cparams.flash_attn,
             cparams.offload_kqv,
             params.swa_full,

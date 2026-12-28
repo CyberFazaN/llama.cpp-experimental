@@ -289,6 +289,40 @@ static void test(void) {
 
     // missing value
     argv = {"binary_name", "-m"};
+    {
+        const auto parse_cache_types = [&](std::vector<std::string> args) {
+            common_params p;
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), p, LLAMA_EXAMPLE_SERVER));
+            return p;
+        };
+        const auto defaults = llama_context_default_params();
+        assert(defaults.type_k_swa == GGML_TYPE_COUNT && defaults.type_v_swa == GGML_TYPE_COUNT);
+
+        const auto target = parse_cache_types({"test", "-m", "model.gguf", "-ctks", "bf16",
+                "-ctk", "q4_1", "-ctv", "q8_0", "--cache-type-k-swa", "f16", "--spec-draft-type-v-swa", "f32"});
+        const auto target_ctx = common_context_params_to_llama(target);
+        assert(target_ctx.type_k == GGML_TYPE_Q4_1 && target_ctx.type_v == GGML_TYPE_Q8_0);
+        assert(target_ctx.type_k_swa == GGML_TYPE_F16 && target_ctx.type_v_swa == GGML_TYPE_COUNT);
+
+        const auto draft_ctx = common_context_params_to_llama(common_base_params_to_speculative(target));
+        assert(draft_ctx.type_k == GGML_TYPE_F16 && draft_ctx.type_v == GGML_TYPE_F16);
+        assert(draft_ctx.type_k_swa == GGML_TYPE_COUNT && draft_ctx.type_v_swa == GGML_TYPE_F32);
+
+        const auto reversed = parse_cache_types({"test", "-m", "model.gguf", "-ctk", "q4_1",
+                "--cache-type-k-swa", "f16", "-ctvs", "f32", "--spec-draft-type-k-swa", "bf16"});
+        assert(reversed.cache_type_k_swa == target.cache_type_k_swa);
+        assert(reversed.cache_type_v_swa == GGML_TYPE_F32);
+        assert(common_base_params_to_speculative(reversed).cache_type_k_swa == GGML_TYPE_BF16);
+        assert(common_base_params_to_speculative(reversed).cache_type_v_swa == GGML_TYPE_COUNT);
+
+        for (const char * flag : {"--cache-type-k-swa", "--cache-type-v-swa",
+                "--spec-draft-type-k-swa", "--spec-draft-type-v-swa"}) {
+            std::vector<std::string> args{"test", "-m", "model.gguf", flag, "invalid"};
+            common_params invalid;
+            assert(!common_params_parse(args.size(), list_str_to_char(args).data(), invalid, LLAMA_EXAMPLE_SERVER));
+        }
+    }
+
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
     // wrong value (int)
@@ -551,6 +585,23 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
+
+    setenv("LLAMA_ARG_CACHE_TYPE_K_SWA", "q8_0", true);
+    setenv("LLAMA_ARG_CACHE_TYPE_V_SWA", "f32", true);
+    setenv("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K_SWA", "bf16", true);
+    setenv("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V_SWA", "q4_1", true);
+    {
+        common_params cache_params;
+        argv = {"binary_name", "-ctks", "f16", "--spec-draft-type-v-swa", "q8_0"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), cache_params, LLAMA_EXAMPLE_SERVER));
+        assert(cache_params.cache_type_k_swa == GGML_TYPE_F16 && cache_params.cache_type_v_swa == GGML_TYPE_F32);
+        assert(cache_params.speculative.draft.cache_type_k_swa == GGML_TYPE_BF16);
+        assert(cache_params.speculative.draft.cache_type_v_swa == GGML_TYPE_Q8_0);
+    }
+    unsetenv("LLAMA_ARG_CACHE_TYPE_K_SWA");
+    unsetenv("LLAMA_ARG_CACHE_TYPE_V_SWA");
+    unsetenv("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K_SWA");
+    unsetenv("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V_SWA");
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");

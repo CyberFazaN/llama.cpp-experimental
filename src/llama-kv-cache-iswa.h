@@ -18,6 +18,8 @@ public:
                          bool   no_alloc,
                     ggml_type   type_k,
                     ggml_type   type_v,
+                    ggml_type   type_k_swa,
+                    ggml_type   type_v_swa,
                          bool   v_trans,
                          bool   offload,
                          bool   swa_full,
@@ -36,6 +38,8 @@ public:
           const llama_hparams & hparams,
                     ggml_type   type_k,
                     ggml_type   type_v,
+                    ggml_type   type_k_swa,
+                    ggml_type   type_v_swa,
                          bool   v_trans,
                          bool   offload,
                          bool   swa_full,
@@ -92,6 +96,8 @@ public:
 
 private:
     const bool unified;
+    const bool v_trans;
+    const bool split_types;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 //
 // llama_kv_cache_iswa
@@ -16,6 +17,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
                      bool   no_alloc,
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa,
                      bool   v_trans,
                      bool   offload,
                      bool   swa_full,
@@ -27,7 +30,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share) :
-    llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
+    llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, type_k_swa, type_v_swa,
+            v_trans, offload, swa_full, unified,
             kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
 }
 
@@ -37,6 +41,8 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
       const llama_hparams & hparams,
                 ggml_type   type_k,
                 ggml_type   type_v,
+                ggml_type   type_k_swa,
+                ggml_type   type_v_swa,
                      bool   v_trans,
                      bool   offload,
                      bool   swa_full,
@@ -47,7 +53,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share) :
+    unified(unified),
+    v_trans(v_trans),
+    split_types(type_k_swa != type_k || type_v_swa != type_v) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -80,16 +89,45 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
         size_swa = size_base;
     }
 
-    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells\n", __func__, size_base);
+    LLAMA_LOG_INFO("%s: creating non-SWA KV cache, size = %u cells, K = %s, V = %s\n",
+            __func__, size_base, ggml_type_name(type_k), ggml_type_name(type_v));
 
-    llama_memory_t mem_other_base = nullptr;
-    if (mem_other) {
-        mem_other_base = static_cast<llama_kv_cache_iswa *>(mem_other)->get_base();
+    auto * other = dynamic_cast<llama_kv_cache_iswa *>(mem_other);
+    if (mem_other && !other) {
+        throw std::runtime_error("shared KV owner does not have an iSWA cache");
     }
 
-    llama_memory_t mem_other_swa = nullptr;
-    if (mem_other) {
-        mem_other_swa = static_cast<llama_kv_cache_iswa *>(mem_other)->get_swa();
+    auto * mem_other_base = other ? other->get_base() : nullptr;
+    auto * mem_other_swa  = other ? other->get_swa()  : nullptr;
+
+    if (other && share && (split_types || other->split_types)) {
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                continue;
+            }
+
+            const int32_t owner_il = share(il);
+            if (owner_il < 0) {
+                continue;
+            }
+
+            const bool swa = model.hparams.is_swa(il);
+            const auto * owner = swa ? mem_other_swa : mem_other_base;
+            const auto * k = owner->get_k_storage(owner_il);
+            const auto * v = owner->get_v_storage(owner_il);
+            const ggml_type requested_k = swa ? type_k_swa : type_k;
+            const ggml_type requested_v = swa ? type_v_swa : type_v;
+            if (k->type != requested_k || (v && v->type != requested_v)) {
+                throw std::runtime_error(format("layer %u requested shared KV types %s/%s but owner layer %d uses %s/%s",
+                        il, ggml_type_name(requested_k), ggml_type_name(requested_v), owner_il,
+                        ggml_type_name(k->type), v ? ggml_type_name(v->type) : "none"));
+            }
+            if (other->v_trans != v_trans || owner->get_n_stream() != (unified ? 1 : n_seq_max) ||
+                    k->ne[0] != hparams.n_embd_k_gqa(il) ||
+                    (v && v->ne[0] != (!v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max()))) {
+                throw std::runtime_error(format("layer %u shared KV storage is incompatible with owner layer %d", il, owner_il));
+            }
+        }
     }
 
     kv_base = std::make_unique<llama_kv_cache>(
@@ -97,10 +135,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             v_trans, offload, unified, size_base, n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
 
-    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+    LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells, K = %s, V = %s\n",
+            __func__, size_swa, ggml_type_name(type_k_swa), ggml_type_name(type_v_swa));
 
     kv_swa = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams, type_k, type_v,
+            model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
 }

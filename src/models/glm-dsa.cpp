@@ -227,6 +227,10 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
         llama_kv_cache::layer_filter_cb filter =
             [&](uint32_t il) { return il >= hparams.n_layer(); };
 
+        if (params.swa_layout) {
+            return nullptr;
+        }
+
         return new llama_kv_cache(
                 *this,
                 params.no_alloc,
@@ -255,12 +259,20 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
     if (arch == LLM_ARCH_GLM_LOOP) {
+        if (describe_swa_cache(params, filter_mla, false, true)) {
+            return nullptr;
+        }
         return new llama_kv_cache_dsa_iswa(
-                *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
+                *this, params.no_alloc, params.type_k, params.type_v, params.type_k_swa, params.type_v_swa,
+                !cparams.flash_attn,
                 cparams.offload_kqv, params.swa_full, cparams.kv_unified,
                 cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
                 filter_mla, filter_lid, nullptr,
                 cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
+    }
+
+    if (params.swa_layout) {
+        return nullptr;
     }
 
     return new llama_kv_cache_dsa(

@@ -149,6 +149,10 @@ void llama_model_mistral_large4::load_arch_tensors(llama_model_loader &) {
 }
 
 llama_memory_i * llama_model_mistral_large4::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.swa_layout) {
+        return nullptr;
+    }
+
     // only "full" layers own an indexer, so the shared layers need no indexer cache
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return hparams.is_indexer_full(il); };
 

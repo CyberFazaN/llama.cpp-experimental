@@ -155,6 +155,10 @@ void llama_model_hy_v4::load_arch_tensors(llama_model_loader &) {
 }
 
 llama_memory_i * llama_model_hy_v4::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.swa_layout) {
+        return nullptr;
+    }
+
     if (hparams.indexer_top_k == 0) {
         // full-attention checkpoint: no indexer, so no indexer key cache
         return new llama_kv_cache(

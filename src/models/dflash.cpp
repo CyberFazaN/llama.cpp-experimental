@@ -154,12 +154,17 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
     // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
     if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
+        if (describe_swa_cache(params, nullptr)) {
+            return nullptr;
+        }
 
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
                 params.type_k,
                 params.type_v,
+                params.type_k_swa,
+                params.type_v_swa,
                 !cparams.flash_attn,
                 cparams.offload_kqv,
                 params.swa_full,
