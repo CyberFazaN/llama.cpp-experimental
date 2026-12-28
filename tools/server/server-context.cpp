@@ -436,7 +436,7 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, server_prompt_cache::protection * keep = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -445,22 +445,25 @@ struct server_slot {
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (cur_size_tgt == 0 || (ctx_dft && cur_size_dft == 0)) {
+            SLT_ERR(*this, "%s", "failed to get prompt state size\n");
+            return false;
+        }
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, keep);
         if (cur == nullptr) {
             return false;
         }
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-        if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
+        if (!prompt_cache.finish_save(n_tgt, n_dft)) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            prompt_cache.states.pop_back();
             return false;
         }
 
@@ -469,10 +472,12 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
-        if (!res) {
+    server_prompt_cache::load_result prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, server_prompt_cache::protection * retry = nullptr) {
+        const auto res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, retry);
+        if (res.status == server_prompt_cache::load_result::failed) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+            prompt_clear();
+            spec_ckpt.clear();
         }
 
         return res;
@@ -2100,7 +2105,7 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
+    void cache_idle_slots(int32_t id_slot_keep = -1, server_prompt_cache::protection * keep = nullptr) {
         if (!params_base.cache_idle_slots) {
             return;
         }
@@ -2109,9 +2114,9 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (slot.prompt_save(*prompt_cache, keep)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
+                    prompt_cache->update(keep);
                 }
 
                 if (params_base.kv_unified) {
@@ -2128,23 +2133,26 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
-
         const auto lora = get_task_lora(task);
+        {
+            int lcp = 0;
+            float f_keep = -1.0f;
+            const auto candidate = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp, f_keep);
+            server_prompt_cache::protection keep{candidate == prompt_cache->states.cend() ? nullptr : &*candidate};
+            slot.prompt_save(*prompt_cache, &keep);
+        }
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-            slot.prompt_clear();
-
+        const auto result = slot.prompt_load(*prompt_cache, task.tokens, lora);
+        if (result.status == server_prompt_cache::load_result::failed) {
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
             // the cache entry is kept on failure, so free those slots and retry once
             if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+                server_prompt_cache::protection retry{result.failed_state};
+                cache_idle_slots(slot.id, &retry);
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
-                }
+                slot.prompt_load(*prompt_cache, task.tokens, lora, &retry);
             }
         }
 

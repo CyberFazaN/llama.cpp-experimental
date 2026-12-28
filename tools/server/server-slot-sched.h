@@ -172,6 +172,17 @@ private:
 std::string server_prompt_cache_disk_compat(const common_params & params, uint64_t id_tgt, std::optional<uint64_t> id_dft);
 
 struct server_prompt_cache {
+    // The caller owns this only for the duration of a cache update or retry.
+    struct protection {
+        const server_prompt_cache_state * state = nullptr;
+    };
+
+    struct load_result {
+        enum { no_match, restored, failed } status = no_match;
+        const server_prompt_cache_state * failed_state = nullptr;
+        bool from_disk = false;
+    };
+
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
@@ -192,7 +203,10 @@ struct server_prompt_cache {
 
     size_t n_tokens() const;
 
-    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
+    server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft, protection * keep = nullptr);
+
+    // Finish writing the entry appended by alloc(), discarding it on a short write.
+    bool finish_save(size_t n_main, size_t n_drft);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
     // lcp: the common prefix of that state with `tokens_new`
@@ -202,11 +216,11 @@ struct server_prompt_cache {
     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
 
-    // restore the result of find_better into the slot `id_slot`
+    // restore the selected state into the slot `id_slot`, or retry a still-protected source
     // n_ctx_slot: longer prompts are not loaded from the disk
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
+    load_result load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot, protection * retry = nullptr);
 
-    void update();
+    void update(protection * keep = nullptr);
 
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();
@@ -214,7 +228,11 @@ struct server_prompt_cache {
 private:
     void save_to_disk(const server_prompt_cache_state & state);
 
-    void pop_oldest();
+    size_t token_limit(size_t bytes, size_t tokens) const;
+
+    std::list<server_prompt_cache_state>::iterator oldest_unprotected(const protection * keep);
+
+    void evict(std::list<server_prompt_cache_state>::iterator it);
 };
 
 // what the scheduler needs to know about a slot
