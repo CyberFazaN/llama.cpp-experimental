@@ -96,6 +96,7 @@ def test_synth_is_deterministic():
     global server
     assert server.spec_draft_n_max is not None
     server.spec_synth_rates = [0.75 ** (i + 1) for i in range(server.spec_draft_n_max)]
+    server.n_slots = 2
     server.start()
 
     request = {
@@ -104,14 +105,22 @@ def test_synth_is_deterministic():
         "top_k": 5,
         "seed": 4242,
         "n_predict": 32,
+        "cache_prompt": False,
+        "ignore_eos": True,
+        "return_tokens": True,
     }
-    responses = [server.make_request("POST", "/completion", data=request) for _ in range(2)]
+    slots = (0, 1, 0)
+    responses = [server.make_request("POST", "/completion", data={**request, "id_slot": slot}) for slot in slots]
 
-    for res in responses:
+    expected = responses[0].body
+    for slot, res in zip(slots, responses):
         assert res.status_code == 200
+        assert res.body["id_slot"] == slot
         assert res.body["timings"]["draft_n"] > 0
-    assert responses[0].body["timings"]["draft_n"] == responses[1].body["timings"]["draft_n"]
-    assert responses[0].body["timings"]["draft_n_accepted"] == responses[1].body["timings"]["draft_n_accepted"]
+        assert res.body["timings"]["draft_n"] == expected["timings"]["draft_n"]
+        assert res.body["timings"]["draft_n_accepted"] == expected["timings"]["draft_n_accepted"]
+        assert len(res.body["tokens"]) == request["n_predict"]
+        assert res.body["tokens"] == expected["tokens"]
 
 
 def test_synth_ignores_target_tokens():
