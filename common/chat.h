@@ -360,6 +360,7 @@ struct common_chat_params {
     common_chat_prompt                  prompt;
     std::string                         grammar;
     bool                                grammar_lazy         = false;
+    bool                                grammar_is_default   = false; // yields to a user grammar already in sampling params
     std::string                         generation_prompt;
     bool                                supports_thinking    = false;
     std::string                         thinking_start_tag;  // e.g., "<think>"
@@ -495,7 +496,8 @@ class common_chat_session {
   private:
     common_chat_prompt                  prompt_parts;
     std::string                         grammar_text;
-    bool                                grammar_lazy = false;
+    bool                                grammar_lazy       = false;
+    bool                                grammar_is_default = false;
     std::vector<common_grammar_trigger> grammar_triggers;
     std::set<llama_token>               preserved_tokens;
     std::vector<std::string>            stops;

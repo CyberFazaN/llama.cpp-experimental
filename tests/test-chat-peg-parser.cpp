@@ -21,6 +21,7 @@ static void test_example_qwen3_coder(testing & t);
 static void test_example_qwen3_non_coder(testing & t);
 static void test_command7_parser_compare(testing & t);
 static void test_prefix_tool_names(testing & t);
+static void test_muse_bare_recipient(testing & t);
 static void test_tagged_peg_parser(testing & t);
 static void test_permute(testing & t);
 static void test_invalid_utf8(testing & t);
@@ -41,6 +42,7 @@ int main(int argc, char * argv[]) {
     t.test("qwen3 non-coder", test_example_qwen3_non_coder);
     t.test("comparison", test_command7_parser_compare);
     t.test("prefix tool names", test_prefix_tool_names);
+    t.test("Muse bare recipient", test_muse_bare_recipient);
     t.test("tagged peg parser", test_tagged_peg_parser);
     t.test("permute", test_permute);
     t.test("invalid utf8", test_invalid_utf8);
@@ -877,6 +879,120 @@ static void test_prefix_tool_names(testing & t) {
             t.assert_equal("tool name", "special_function", msg.tool_calls[0].name);
         }
     });
+}
+
+static void test_muse_bare_recipient(testing & t) {
+    auto tmpls = common_chat_templates_init(nullptr,
+        "{# <atem:function_calls> <|eom|> #}"
+        "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}");
+    common_chat_templates_inputs inputs;
+    common_chat_msg user;
+    user.role = "user";
+    user.content = "Hello.";
+    inputs.messages = { user };
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    inputs.tools = { { "known", "", R"({"type":"object","properties":{"arg":{"type":"number"}}})" } };
+
+    auto rejects = [&](const common_chat_input & output) {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        try {
+            session.finish(output);
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+        return false;
+    };
+
+    const std::string header = " to=other<|message|>";
+    for (const std::string output : {
+             " to=<|message|>Text.", " to=bad name<|message|>Text.", " to=<tag><|message|>Text.", " to=café<|message|>Text.",
+             " to=known<|message|>Text.", " to=other<|message|><atem:invoke name=\"other\">broken",
+             " to=other<|message|>Text.<|message|>Hidden.",
+             " to=other<|message|>Text.<|start|>assistant to=user<|message|>Done.",
+             " to=other<|message|>Text.<|eom|><|start|>assistant to=second<|message|>More.",
+             " to=other<|message|>Text.<|eot|><|start|>assistant to=user<|message|>Done.",
+             " to=user<|message|>Done.<|eom|><|start|>assistant to=other<|message|>Text.",
+         }) {
+        t.assert_true(output, rejects(common_chat_input(output)));
+    }
+
+    t.test("incomplete header and possible ATEM prefix", [&](testing & t) {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto & pending = session.feed(common_chat_input(" to=other<|mes"));
+        t.assert_true("pending header has no content", pending.content.empty());
+        t.assert_true("pending header has no reasoning", pending.reasoning_content.empty());
+        t.assert_true("pending header has no call", pending.tool_calls.empty());
+
+        const auto & payload = session.feed(common_chat_input("sage|>Text.<ate"));
+        t.assert_equal("body prefix", "Text.", payload.content);
+        t.assert_true("body has no reasoning", payload.reasoning_content.empty());
+        t.assert_true("body has no call", payload.tool_calls.empty());
+        const auto & final = session.finish(common_chat_input("rial>"));
+        t.assert_equal("literal body", "Text.<aterial>", final.content);
+        t.assert_true("literal body has no call", final.tool_calls.empty());
+    });
+
+    t.test("malformed suffix after a streamed body", [&](testing & t) {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        t.assert_equal("visible prefix", "Text.", session.feed(common_chat_input(header + "Text.")).content);
+        const auto & pending = session.feed(common_chat_input("<|eom|><|start|>assistant to=u"));
+        t.assert_equal("no new content before a complete final header", "Text.", pending.content);
+        t.assert_true("no reasoning delta", pending.reasoning_content.empty());
+        t.assert_true("no tool delta", pending.tool_calls.empty());
+        bool rejected = false;
+        try {
+            session.finish(common_chat_input("nlisted<|message|>Hidden."));
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        t.assert_true("second unknown turn fails", rejected);
+    });
+
+    t.test("incomplete header at finish", [&](testing & t) {
+        common_chat_session session(tmpls.get(), nullptr, inputs);
+        const auto & msg = session.finish(common_chat_input(" to=oth"));
+        t.assert_true("unfinished header has no content", msg.content.empty());
+        t.assert_true("unfinished header has no reasoning", msg.reasoning_content.empty());
+        t.assert_true("unfinished header has no call", msg.tool_calls.empty());
+    });
+
+    common_peg_tokens specials;
+    specials.ids = { { "<atem:invoke", 1 }, { "<|video|>", 2 }, { "<|reserved|>", 3 } };
+    specials.tokens = {
+        { 1, { "<atem:invoke", LLAMA_TOKEN_ATTR_USER_DEFINED } },
+        { 2, { "<|video|>",    LLAMA_TOKEN_ATTR_USER_DEFINED } },
+        { 3, { "<|reserved|>", LLAMA_TOKEN_ATTR_CONTROL } },
+    };
+    common_chat_templates_set_specials(tmpls.get(), specials);
+    for (const auto & [piece, id] : specials.ids) {
+        common_chat_input output(header + "Text.");
+        output.append(piece, id);
+        t.assert_true(piece, rejects(output));
+    }
+
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    t.assert_true("required tools do not recover", rejects(common_chat_input(header + "Text.")));
+    t.assert_true("missing ATEM invocation", rejects(common_chat_input(" to=known<|message|>Text.")));
+    t.assert_true("mismatched invocation", rejects(common_chat_input(
+        " to=known<|message|><atem:function_calls><atem:invoke name=\"other\"></atem:invoke></atem:function_calls>")));
+    t.assert_true("malformed declared argument", rejects(common_chat_input(
+        " to=known<|message|><atem:function_calls><atem:invoke name=\"known\">"
+        "<atem:parameter name=\"arg\">invalid</atem:parameter></atem:invoke></atem:function_calls>")));
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+    t.assert_true("automatic tools do not recover", rejects(common_chat_input(header + "Text.")));
+
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+    inputs.json_schema = R"({"type":"object"})";
+    t.assert_true("structured output does not recover", rejects(common_chat_input(header + "{}")));
+
+    inputs.json_schema.clear();
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+    common_chat_session raw(tmpls.get(), nullptr, inputs);
+    const auto & raw_msg = raw.finish(common_chat_input(header + "Text."));
+    t.assert_equal("content-only mode retains the raw header", header + "Text.", raw_msg.content);
+    t.assert_true("content-only mode has no call", raw_msg.tool_calls.empty());
 }
 
 static void test_tagged_peg_parser(testing & t) {

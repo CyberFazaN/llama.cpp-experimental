@@ -34,7 +34,22 @@ common_chat_params muse_dialect::init(
         const autoparser::generation_params & inputs) const {
     common_chat_params data;
 
-    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs);
+    const bool has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
+    const bool has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
+    const bool may_call_tools      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    const bool extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+
+    std::optional<json> additional_context;
+    if (has_response_format) {
+        additional_context = json{
+            { "response_format", {
+                { "type", "json_schema" },
+                { "json_schema", { { "schema", inputs.json_schema } } },
+            } },
+        };
+    }
+
+    data.prompt            = common_chat_template_direct_apply_impl(tmpl, inputs, std::nullopt, std::nullopt, additional_context);
     data.generation_prompt = "<|start|>assistant";
     data.format            = COMMON_CHAT_FORMAT_PEG_NATIVE;
     data.supports_thinking = true;
@@ -67,12 +82,8 @@ common_chat_params muse_dialect::init(
         data.prompt.append(data.generation_prompt);
     }
 
-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-
-    auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
-    auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
-    // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    const bool parse_no_call   = !has_response_format && !may_call_tools && extract_reasoning;
+    const bool include_grammar = has_response_format || may_call_tools || (parse_no_call && inputs.grammar.empty());
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
@@ -80,23 +91,30 @@ common_chat_params muse_dialect::init(
         auto eom         = p.token("<|eom|>");
         auto start       = p.rule("start", start_token + p.literal("assistant"));
 
-        if (!extract_reasoning && !include_grammar) {
+        if (!has_response_format && !may_call_tools && !extract_reasoning) {
             return start + p.content(p.rest());
         }
 
+        auto until_boundary = [&](const common_peg_parser & boundary) {
+            // Until stops before a partial delimiter. Wait there before the next rule checks the suffix.
+            return p.until(boundary) + p.gbnf(p.optional(p.negate(boundary)), "");
+        };
+        auto eot       = p.token("<|eot|>");
+        auto turn_end  = eom | eot;
+        auto turn_body = parse_no_call ? until_boundary(turn_end | start_token | message) : p.until(eom);
         if (extract_reasoning) {
-            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(p.until(eom)) + eom);
+            p.rule("analysis", p.literal(" to=self") + message + p.reasoning(turn_body) + eom);
         } else {
-            p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
+            p.rule("analysis", p.literal(" to=self") + message + p.content(turn_body) + eom);
         }
         auto analysis = p.ref("analysis");
 
-        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(p.until(eom)) + eom);
+        auto preamble = p.rule("preamble", p.literal(" to=commentary") + message + p.content(turn_body) + eom);
 
         auto aside = p.rule("aside", analysis | preamble);
 
         auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
+        auto final_msg  = p.rule("final", recipient + message + p.content(turn_body));
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
@@ -107,7 +125,7 @@ common_chat_params muse_dialect::init(
             return p.zero_or_more(start + analysis) + start + response_format;
         }
 
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (may_call_tools) {
             auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
             auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
@@ -179,14 +197,46 @@ common_chat_params muse_dialect::init(
             return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
+        const char * strict_rule = "no-call-turn";
+        auto strict = p.rule(strict_rule, p.optional(start + analysis) + start + final_msg);
+        auto finish = p.optional(turn_end) + p.end();
+        auto final_turn = start + final_msg + finish;
+
+        std::vector<common_peg_parser> reserved{
+            p.literal("self") + message, p.literal("commentary") + message, p.literal("user") + message,
+        };
+        if (has_tools) {
+            foreach_function(inputs.tools, [&](size_t, const json & tool) {
+                reserved.push_back(p.literal(tool.at("function").at("name").get<std::string>()) + message);
+            });
+        }
+
+        std::vector<common_peg_parser> body_ends{
+            turn_end, p.literal("<atem:"), p.literal("</atem:"),
+            p.token("<|patch|>"), p.token("<|video|>"), p.token("<|audio|>"),
+        };
+        for (const auto & piece : data.preserved_tokens) {
+            body_ends.push_back(p.token(piece));
+        }
+        for (const auto & [id, token] : inputs.specials.tokens) {
+            if (token.attr & LLAMA_TOKEN_ATTR_CONTROL) {
+                body_ends.push_back(p.token(token.text));
+            }
+        }
+        auto bare_recipient = start + p.literal(" to=") + p.negate(p.choice(reserved)) + p.chars("[A-Za-z0-9_.-]") + message;
+        auto recovered = bare_recipient + p.content(until_boundary(p.choice(body_ends))) +
+                         p.optional((eom + p.optional(final_turn)) | eot) + p.end();
+
+        // Keep the strict rule reachable for GBNF while PEG accepts historical asides and bare unknown text.
+        auto history = p.zero_or_more(start + aside) + (final_turn | recovered);
+        return p.gbnf((strict + finish) | history, strict_rule);
     });
 
     if (include_grammar) {
-        // Every message starts with a recipient header, so the grammar is not lazy.
-        // The model cannot generate a recipient that is not self, commentary, user, or a tool.
-        data.grammar_lazy = false;
-        data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+        // Every message starts with a recipient header, so the grammar is eager.
+        data.grammar_lazy       = false;
+        data.grammar_is_default = parse_no_call;
+        data.grammar            = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder);
         });
     }

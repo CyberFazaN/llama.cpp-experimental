@@ -2073,6 +2073,7 @@ common_chat_session::common_chat_session(const common_chat_templates *        tm
 
     grammar_text           = std::move(applied.grammar);
     grammar_lazy           = applied.grammar_lazy;
+    grammar_is_default     = applied.grammar_is_default;
     stops                  = std::move(applied.additional_stops);
     generation_prompt_text = applied.generation_prompt;
     thinking_start         = std::move(applied.thinking_start_tag);
@@ -2116,7 +2117,9 @@ void common_chat_session::apply_sampling(common_params_sampling & sampling) cons
     if (!templated) {
         return;
     }
-    if (!grammar_text.empty()) {
+    const bool use_user_grammar = grammar_is_default && sampling.grammar.type == COMMON_GRAMMAR_TYPE_USER &&
+                                  !sampling.grammar.empty();
+    if (!grammar_text.empty() && !use_user_grammar) {
         sampling.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, grammar_text};
     } else if (sampling.grammar.type == COMMON_GRAMMAR_TYPE_OUTPUT_FORMAT) {
         // drop the schema grammar when the template does not use it, since it would reject the generation prompt
