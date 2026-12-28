@@ -418,6 +418,9 @@ struct server_slot {
 
     server_prompt prompt;
 
+    // The slot still holds the previous prompt after assigning this task.
+    int id_task_displaced = -1;
+
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
     int     id_task_donor  = -1;
@@ -436,7 +439,7 @@ struct server_slot {
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
 
-    bool prompt_save(server_prompt_cache & prompt_cache) const {
+    bool prompt_save(server_prompt_cache & prompt_cache, server_prompt_cache::protection * keep = nullptr) const {
         if (prompt.tokens.size() == 0) {
             return false;
         }
@@ -445,22 +448,25 @@ struct server_slot {
 
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+        if (cur_size_tgt == 0 || (ctx_dft && cur_size_dft == 0)) {
+            SLT_ERR(*this, "%s", "failed to get prompt state size\n");
+            return false;
+        }
 
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, keep);
         if (cur == nullptr) {
             return false;
         }
 
         const size_t n_tgt = llama_state_seq_get_data_ext(ctx_tgt, cur->data.main.data(), cur_size_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), cur_size_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-        if (n_tgt != cur_size_tgt || n_dft != cur_size_dft) {
+        if (!prompt_cache.finish_save(n_tgt, n_dft)) {
             SLT_ERR(*this, "%s", "failed to save complete prompt state\n");
-            prompt_cache.states.pop_back();
             return false;
         }
 
@@ -469,22 +475,31 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx);
-        if (!res) {
+    server_prompt_cache::load_result prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, server_prompt_cache::protection * retry = nullptr) {
+        const auto res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, n_ctx, retry);
+        if (res.status == server_prompt_cache::load_result::failed) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
+            prompt_clear();
+            spec_ckpt.clear();
+        } else if (res.status == server_prompt_cache::load_result::restored) {
+            id_task_displaced = -1;
         }
 
         return res;
     }
 
-    void prompt_clear() {
+    void prompt_clear(bool keep_task_metadata = false) {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
 
-        prompt.clear();
+        if (keep_task_metadata) {
+            prompt.clear_state();
+        } else {
+            prompt.clear();
+        }
 
+        id_task_displaced = -1;
         shares_cells = false;
     }
 
@@ -528,6 +543,8 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+        i_batch = -1;
+        id_task_displaced = -1;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -983,6 +1000,7 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+        other.id_task_displaced = -1;
     }
 
     // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
@@ -1003,6 +1021,8 @@ struct server_slot {
 
         shares_cells       = true;
         other.shares_cells = true;
+        id_task_displaced       = -1;
+        other.id_task_displaced = -1;
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1016,6 +1036,7 @@ struct server_slot {
         other.stats = stats;
 
         other.prompt = prompt.clone();
+        other.id_task_displaced = -1;
         other.init_sampler();
     }
 };
@@ -2106,7 +2127,7 @@ private:
     }
 
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
-    void cache_idle_slots(int32_t id_slot_keep = -1) {
+    void cache_idle_slots(int32_t id_slot_keep = -1, server_prompt_cache::protection * keep = nullptr) {
         if (!params_base.cache_idle_slots) {
             return;
         }
@@ -2115,9 +2136,9 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                if (slot.prompt_save(*prompt_cache)) {
+                if (slot.prompt_save(*prompt_cache, keep)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                    prompt_cache->update();
+                    prompt_cache->update(keep);
                 }
 
                 if (params_base.kv_unified) {
@@ -2128,35 +2149,87 @@ private:
         }
     }
 
-    // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    static bool can_reclaim_for_task(const server_task & task) {
+        return task.type == SERVER_TASK_TYPE_COMPLETION && can_share_task(task) &&
+            !task.tokens.empty() && task.tokens.n_media() == 0 && task.params.n_cache_reuse == 0;
+    }
+
+    bool can_mark_displaced_prompt(const server_slot & slot, const server_task & task, const std::vector<common_adapter_lora_info> & lora) const {
+        if (!params_base.kv_unified || !params_base.cache_idle_slots || params_base.ctx_shift || !prompt_cache ||
+            !can_reclaim_for_task(task) || !slot.task_prev || !can_reclaim_for_task(*slot.task_prev) ||
+            slot.shares_cells || slot.prompt.tokens.empty() || slot.prompt.tokens.n_media() != 0 ||
+            !are_lora_equal(slot.prompt.lora, lora) || lora_all_alora(lora) ||
+            2LL * slot.prompt.tokens.get_common_prefix(task.tokens) >= slot.prompt.n_tokens()) {
+            return false;
+        }
+
+        return std::any_of(prompt_cache->states.cbegin(), prompt_cache->states.cend(), [&](const auto & source) {
+            return source.matches_text_prompt(slot.prompt, slot.ctx_dft != nullptr);
+        });
+    }
+
+    void reclaim_displaced_prompt(const server_slot & destination, const server_prompt_cache_state & source) {
+        for (auto & slot : slots) {
+            if (slot.id == destination.id || slot.state != SLOT_STATE_STARTED || !slot.task ||
+                slot.id_task_displaced < 0 || slot.id_task_displaced != slot.task->id || slot.shares_cells || slot.id_slot_donor != -1 ||
+                slot.n_tokens_split != -1 || slot.stats.n_prompt_processed != 0 || slot.i_batch != -1 ||
+                !slot.spec_i_batch.empty() || !slot.spec_draft.empty() || !slot.spec_draft_q.empty() || !slot.spec_ckpt.empty() || slot.spec_is_replay ||
+                !are_lora_equal(slot.lora, slot.prompt.lora) || !source.matches_text_prompt(slot.prompt, slot.ctx_dft != nullptr) ||
+                llama_memory_seq_pos_max(llama_get_memory(slot.ctx_tgt), slot.id) < 0) {
+                continue;
+            }
+
+            const bool has_waiter = std::any_of(slots.cbegin(), slots.cend(), [&](const auto & other) {
+                return other.state == SLOT_STATE_WAIT_OTHER && other.task &&
+                    (other.id_slot_donor == slot.id || other.task->id_parent == slot.task->id);
+            });
+            if (has_waiter) {
+                continue;
+            }
+
+            SLT_DBG(slot, "%s", "__TEST_TAG_RECLAIM_DISPLACED_PROMPT__\n");
+            slot.prompt_clear(/* keep_task_metadata = */ true);
+            return;
+        }
+    }
+
+    // Returns true if the outgoing slot prompt was left in place.
+    bool update_prompt_cache(server_slot & slot, const server_task & task, const std::vector<common_adapter_lora_info> & lora) {
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
 
-        slot.prompt_save(*prompt_cache);
+        {
+            int lcp = 0;
+            float f_keep = -1.0f;
+            const auto candidate = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp, f_keep);
+            server_prompt_cache::protection keep{candidate == prompt_cache->states.cend() ? nullptr : &*candidate};
+            slot.prompt_save(*prompt_cache, &keep);
+        }
 
-        const auto lora = get_task_lora(task);
-
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-            slot.prompt_clear();
-
+        const auto result = slot.prompt_load(*prompt_cache, task.tokens, lora);
+        if (result.status == server_prompt_cache::load_result::failed) {
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
             // the cache entry is kept on failure, so free those slots and retry once
             if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+                server_prompt_cache::protection retry{result.failed_state};
+                cache_idle_slots(slot.id, &retry);
+
+                if (retry.state && !result.from_disk && can_reclaim_for_task(task)) {
+                    reclaim_displaced_prompt(slot, *retry.state);
+                }
 
                 SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
-                }
+                slot.prompt_load(*prompt_cache, task.tokens, lora, &retry);
             }
         }
 
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        return result.status == server_prompt_cache::load_result::no_match;
     }
 
     // return true if at least one slot has been cleared
@@ -2210,6 +2283,7 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        slot.id_task_displaced = -1;
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -3355,7 +3429,8 @@ private:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    const auto task_lora = get_task_lora(task);
+                    const auto plan = slot_sched.select(get_slot_infos(), task, task_lora, prompt_cache.get());
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -3390,11 +3465,10 @@ private:
                     }
 
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
-                    }
+                    const bool kept_prompt = !plan.update_cache || !prompt_cache || update_prompt_cache(*slot, task, task_lora);
 
                     const auto donor = find_donor(*slot, task);
+                    const bool displaced = kept_prompt && donor.id_slot == -1 && can_mark_displaced_prompt(*slot, task, task_lora);
 
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -3417,6 +3491,9 @@ private:
                         slot->n_tokens_donor = donor.n_tokens;
 
                         slot->state = SLOT_STATE_WAIT_OTHER;
+                    } else if (displaced) {
+                        SLT_DBG(*slot, "%s", "__TEST_TAG_MARK_DISPLACED_PROMPT__\n");
+                        slot->id_task_displaced = id_task;
                     }
 
                     cache_idle_slots();
@@ -4401,6 +4478,7 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
+                        slot.id_task_displaced = -1;
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;

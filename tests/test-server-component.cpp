@@ -213,6 +213,129 @@ static void test_server_tokens_get_hash(testing & t) {
 }
 
 //
+// server_prompt_cache
+//
+
+static void test_server_prompt_cache(testing & t) {
+    auto make_prompt = [](llama_tokens tokens) {
+        server_prompt prompt;
+        prompt.tokens = server_tokens(tokens, false);
+        return prompt;
+    };
+
+    const auto a = make_prompt({1, 2, 3});
+    const auto b = make_prompt({4, 5, 6});
+    const auto c = make_prompt({7, 8, 9});
+    const auto longer = make_prompt({1, 2, 3, 10});
+
+    t.test("protected oldest", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        cache.limit_size = 100;
+        server_prompt_cache::protection keep{cache.alloc(a, 40, 0)};
+        if (!t.assert_true("initial save", keep.state && cache.finish_save(40, 0))) {
+            return;
+        }
+
+        t.assert_true("cannot save with only protected state", cache.alloc(b, 61, 0, &keep) == nullptr);
+        t.assert_true("save idle state", cache.alloc(b, 40, 0, &keep) && cache.finish_save(40, 0));
+        t.assert_true("save evicts next oldest state", cache.alloc(c, 40, 0, &keep) && cache.finish_save(40, 0));
+        t.assert_equal("size", size_t(80), cache.size());
+        t.assert_true("oldest retained", !cache.states.empty() && &cache.states.front() == keep.state);
+        t.assert_true("newest installed", !cache.states.empty() && cache.states.back().prompt.tokens.get_tokens() == c.tokens.get_tokens());
+    });
+
+    t.test("prefix pruning and incomplete save", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        server_prompt_cache::protection keep{cache.alloc(a, 40, 0)};
+        if (!t.assert_true("initial save", keep.state && cache.finish_save(40, 0))) {
+            return;
+        }
+
+        t.assert_true("duplicate skipped", cache.alloc(a, 40, 0, &keep) == nullptr);
+        if (!t.assert_true("allocate extending prompt", cache.alloc(longer, 40, 10, &keep) != nullptr)) {
+            return;
+        }
+        t.assert_true("discard incomplete draft write", !cache.finish_save(40, 9));
+        if (!t.assert_true("allocate empty target state", cache.alloc(longer, 0, 10, &keep) != nullptr)) {
+            return;
+        }
+        t.assert_true("discard zero target write", !cache.finish_save(0, 10));
+        t.assert_true("save extending prompt", cache.alloc(longer, 40, 0, &keep) && cache.finish_save(40, 0));
+        t.assert_equal("prefix survives the extending snapshot", size_t(2), cache.states.size());
+        t.assert_true("protected prefix retained", !cache.states.empty() && &cache.states.front() == keep.state);
+    });
+
+    t.test("token pressure during retry", [&](testing & t) {
+        server_prompt_cache cache(0, 6);
+        server_prompt_cache::protection keep{cache.alloc(a, 40, 0)};
+        if (!t.assert_true("initial save", keep.state && cache.finish_save(40, 0))) {
+            return;
+        }
+
+        t.assert_true("cannot save with only protected state", cache.alloc(longer, 40, 0, &keep) == nullptr);
+        t.assert_true("save idle state", cache.alloc(b, 40, 0, &keep) && cache.finish_save(40, 0));
+        t.assert_true("save another idle state", cache.alloc(c, 40, 0, &keep) && cache.finish_save(40, 0));
+        cache.update(&keep);
+        t.assert_equal("within token limit", size_t(6), cache.n_tokens());
+        t.assert_true("protected oldest retained", !cache.states.empty() && &cache.states.front() == keep.state);
+        t.assert_true("unprotected oldest evicted", !cache.states.empty() && cache.states.back().prompt.tokens.get_tokens() == c.tokens.get_tokens());
+
+        cache.limit_size = 1;
+        cache.update(&keep);
+        t.assert_true("hard limit drops the failed source and clears the handle", cache.states.empty() && keep.state == nullptr);
+        t.assert_true("new allocation after invalidation", cache.alloc(b, 1, 0, &keep) && cache.finish_save(1, 0));
+        t.assert_true("new allocation is not protected", keep.state == nullptr);
+    });
+
+    t.test("draft presence mismatch", [&](testing & t) {
+        server_prompt_cache cache(0, 0);
+        auto prompt = b.clone();
+        if (!t.assert_true("save with draft", cache.alloc(a, 40, 10) && cache.finish_save(40, 10))) {
+            return;
+        }
+
+        const auto result = cache.load(prompt, longer.tokens, {}, nullptr, nullptr, 0, 16);
+        t.assert_true("mismatch never starts a restore or a retry", result.status == server_prompt_cache::load_result::no_match && !result.failed_state);
+        t.assert_true("destination unchanged", prompt.tokens.get_tokens() == b.tokens.get_tokens());
+        t.assert_true("incompatible source dropped", cache.states.empty());
+    });
+
+    t.test("clear displaced state", [&](testing & t) {
+        auto prompt = longer.clone();
+        prompt.lora.resize(1);
+        prompt.lora.front().scale = 0.5f;
+        prompt.n_system = 20;
+        prompt.last_user_pos = 30;
+        prompt.last_user_end = 40;
+        prompt.checkpoints.push_back(std::make_shared<common_prompt_checkpoint>());
+
+        prompt.clear_state();
+        t.assert_true("old tokens and checkpoints dropped", prompt.tokens.empty() && prompt.checkpoints.empty());
+        t.assert_equal("assigned adapter retained", 0.5f, prompt.lora.front().scale);
+        t.assert_equal("system boundary retained", 20, prompt.n_system);
+        t.assert_equal("last user start retained", 30, prompt.last_user_pos);
+        t.assert_equal("last user end retained", 40, prompt.last_user_end);
+    });
+
+    t.test("exact displaced snapshot", [&](testing & t) {
+        server_prompt_cache_state source{a.clone(), {{1}, {2}}};
+        t.assert_true("exact prompt and paired state", source.matches_text_prompt(a, true));
+        t.assert_true("different prompt", !source.matches_text_prompt(b, true));
+        t.assert_true("longer prompt", !source.matches_text_prompt(longer, true));
+        t.assert_true("draft presence required to match", !source.matches_text_prompt(a, false));
+
+        auto prompt = a.clone();
+        source.prompt.lora.resize(1);
+        prompt.lora.resize(1);
+        source.prompt.lora.front().scale = 0.5f;
+        prompt.lora.front().scale = 0.7f;
+        t.assert_true("different adapter scale", !source.matches_text_prompt(prompt, true));
+        prompt.lora.front().scale = 0.5f;
+        t.assert_true("same adapter scale", source.matches_text_prompt(prompt, true));
+    });
+}
+
+//
 // server_prompt_cache_disk
 //
 
@@ -2098,6 +2221,7 @@ int main(int argc, char ** argv) {
 
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
+    t.test("server_prompt_cache",             test_server_prompt_cache);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
