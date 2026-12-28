@@ -1090,6 +1090,7 @@ struct llama_model {
 
     // the memory of a context, nullptr when the model keeps nothing between batches
     // the default is a recurrent, hybrid or attention memory, with the layers from get_memory_layers()
+    // With params.swa_layout, describe split storage in the same factory branch and return nullptr without allocating.
     virtual llama_memory_i * create_memory(const llama_memory_params & params, const llama_cparams & cparams) const;
 
     // the layers kept by each part of the default memory
@@ -1127,6 +1128,10 @@ struct llama_model {
     virtual void post_arch_tensors(llama_model_loader &) {}
 
 protected:
+    // Describe the split selected by this factory branch before allocating its caches.
+    bool describe_swa_cache(const llama_memory_params & params, const llama_memory_i::layer_filter_cb & filter,
+            bool base_aux = false, bool concatenate = false) const;
+
     // attention KV cache of the default memory, with SWA when the model uses it
     llama_memory_i * create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const;
 

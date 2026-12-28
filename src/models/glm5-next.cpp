@@ -184,6 +184,10 @@ void llama_model_glm5_next::load_arch_tensors(llama_model_loader & ml) {
 }
 
 llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.swa_layout) {
+        return nullptr;
+    }
+
     // KDA layers are recurrent, the DSA layers use a K-only MLA cache plus an indexer cache.
     // The NextN block is never attended by the trunk graph
     llama_memory_hybrid_idx::layer_filter_cb filter_attn = [&](uint32_t il) {

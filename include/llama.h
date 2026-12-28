@@ -442,6 +442,10 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // [EXPERIMENTAL] Use llama_context_default_params() to get the inheritance defaults.
+        enum ggml_type type_k_swa; // K of the separate SWA cache, GGML_TYPE_COUNT inherits type_k
+        enum ggml_type type_v_swa; // V of the separate SWA cache, GGML_TYPE_COUNT inherits type_v
     };
 
     struct llama_model_tensor_override {

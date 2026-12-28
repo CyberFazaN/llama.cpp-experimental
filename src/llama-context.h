@@ -46,7 +46,9 @@ struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
-                  llama_context_params params);
+                  llama_context_params params,
+                  bool                 kv_base_active,
+                  bool                 kv_split_types);
 
     ~llama_context();
 
@@ -295,7 +297,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only = false, size_t * sizes = nullptr, const llm_fused_op * kv_probe = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -352,6 +355,8 @@ private:
     // use the requested activation type (BF16) if the model, its devices and every op of the reserve graphs support it, else F32
     void resolve_act_type(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
+    bool validate_kv_graph(ggml_cgraph * gf, bool scheduled, const llm_fused_op * kv_probe) const;
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
@@ -367,6 +372,7 @@ private:
 
     llama_cparams cparams;
     bool kv_rows_active = false;
+    const bool kv_split_types;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;

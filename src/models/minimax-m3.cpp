@@ -97,6 +97,10 @@ void llama_model_minimax_m3::load_arch_tensors(llama_model_loader &) {
 }
 
 llama_memory_i * llama_model_minimax_m3::create_memory(const llama_memory_params & params, const llama_cparams & cparams) const {
+    if (params.swa_layout) {
+        return nullptr;
+    }
+
     // only sparse (MSA) layers carry an indexer key cache
     llama_kv_cache::layer_filter_cb filter_idx =
         [&](int32_t il) { return (uint32_t) il < hparams.n_layer() && hparams.is_indexer_full(il); };

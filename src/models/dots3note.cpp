@@ -154,6 +154,10 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params 
         llama_kv_cache::layer_filter_cb filter =
             [&](uint32_t il) { return il >= hparams.n_layer(); };
 
+        if (params.swa_layout) {
+            return nullptr;
+        }
+
         return new llama_kv_cache(
                 *this,
                 params.no_alloc,
@@ -180,11 +184,17 @@ llama_memory_i * llama_model_dots3note::create_memory(const llama_memory_params 
     }
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
+    if (describe_swa_cache(params, filter_mla)) {
+        return nullptr;
+    }
+
     return new llama_kv_cache_dsa_iswa(
             *this,
             params.no_alloc,
             params.type_k,
             params.type_v,
+            params.type_k_swa,
+            params.type_v_swa,
             !cparams.flash_attn,
             cparams.offload_kqv,
             params.swa_full,

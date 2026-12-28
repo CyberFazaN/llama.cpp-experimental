@@ -1,8 +1,13 @@
+#include "llama-cpp.h"
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-cparams.h"
 #include "llama-model.h"
 
 #include <algorithm>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -15,6 +20,165 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+static void init_swa_model(llama_model & model) {
+    init_model(model, 4);
+    auto & hp = model.hparams;
+    hp.swa_type = LLAMA_SWA_TYPE_STANDARD;
+    hp.n_swa = 128;
+    hp.n_embd_head_k_full = hp.n_embd_head_v_full = 128;
+    hp.n_embd_head_k_swa = hp.n_embd_head_v_swa = 64;
+    hp.is_swa_impl[0] = hp.is_swa_impl[2] = true;
+    model.attn_rot = false;
+}
+
+static void test_swa_storage() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_MUSE_GLIMMER, llama_model_default_params()));
+    init_swa_model(*model);
+
+    llama_cparams cparams = {};
+    cparams.n_ctx_seq = 1024;
+    cparams.n_ubatch = 16;
+    cparams.n_seq_max = 1;
+    cparams.flash_attn = true;
+
+    llama_memory_params mem = {};
+    mem.type_k = GGML_TYPE_Q4_1;
+    mem.type_v = GGML_TYPE_Q8_0;
+    mem.type_k_swa = GGML_TYPE_F16;
+    mem.type_v_swa = GGML_TYPE_Q8_0;
+    auto create = [&](bool no_alloc) {
+        mem.no_alloc = no_alloc;
+        return std::unique_ptr<llama_memory_i>(model->create_memory(mem, cparams));
+    };
+
+    auto cache_k = create(false);
+    mem.type_k_swa = GGML_TYPE_Q4_1;
+    mem.type_v_swa = GGML_TYPE_F16;
+    auto cache_v = create(false);
+    auto estimate = create(true);
+
+    const auto check = [](const llama_memory_i & memory, ggml_type k, ggml_type v) {
+        const auto & cache = dynamic_cast<const llama_kv_cache_iswa &>(memory);
+        const auto * base = cache.get_base();
+        const auto * swa = cache.get_swa();
+
+        GGML_ASSERT(base->get_size() == 1024 && swa->get_size() == 256);
+        GGML_ASSERT(base->get_layer_ids() == std::vector<uint32_t>({1, 3}));
+        GGML_ASSERT(swa->get_layer_ids() == std::vector<uint32_t>({0, 2}));
+        size_t bytes = 0;
+        for (const auto * group : {base, swa}) {
+            for (const uint32_t il : group->get_layer_ids()) {
+                const auto * k_storage = group->get_k_storage(il);
+                const auto * v_storage = group->get_v_storage(il);
+                GGML_ASSERT(k_storage->type == (group == swa ? k : GGML_TYPE_Q4_1));
+                GGML_ASSERT(v_storage->type == (group == swa ? v : GGML_TYPE_Q8_0));
+
+                const size_t row = ggml_row_size(k_storage->type, k_storage->ne[0]) +
+                                   ggml_row_size(v_storage->type, v_storage->ne[0]);
+                bytes += row * group->get_size() * group->get_n_stream();
+            }
+        }
+
+        GGML_ASSERT(memory.memory_breakdown().at(ggml_backend_cpu_buffer_type()) == bytes);
+    };
+    check(*cache_k, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+    check(*cache_v, GGML_TYPE_Q4_1, GGML_TYPE_F16);
+    check(*estimate, GGML_TYPE_Q4_1, GGML_TYPE_F16);
+    GGML_ASSERT(cache_v->memory_breakdown() == estimate->memory_breakdown());
+
+    mem.type_v = GGML_TYPE_Q4_1;
+    mem.type_k_swa = GGML_TYPE_F16;
+    mem.type_v_swa = GGML_TYPE_F16;
+    auto priority = create(false);
+    const auto & priority_cache = dynamic_cast<const llama_kv_cache_iswa &>(*priority);
+    GGML_ASSERT(priority_cache.get_base()->type_k() == GGML_TYPE_Q4_1);
+    GGML_ASSERT(priority_cache.get_base()->type_v() == GGML_TYPE_Q4_1);
+    GGML_ASSERT(priority_cache.get_swa()->type_k() == GGML_TYPE_F16);
+    GGML_ASSERT(priority_cache.get_swa()->type_v() == GGML_TYPE_F16);
+
+    const auto & owner = dynamic_cast<const llama_kv_cache_iswa &>(*cache_k);
+    // Both groups must match their owner even when only one context requests a split.
+    for (const bool split_borrower : {false, true}) {
+        bool refused = false;
+        try {
+            llama_kv_cache_iswa shared(*model, true, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0,
+                    GGML_TYPE_Q4_1, split_borrower ? GGML_TYPE_F16 : GGML_TYPE_Q8_0,
+                    false, false, false, false, 1024, 1, 16, cache_k.get(), nullptr,
+                    nullptr, [](int32_t il) { return il; });
+        } catch (const std::runtime_error & err) {
+            refused = std::string(err.what()).find("requested shared KV types") != std::string::npos;
+        }
+        GGML_ASSERT(refused);
+        GGML_ASSERT(owner.get_swa()->get_k_storage(0)->type == GGML_TYPE_F16);
+    }
+
+    llama_kv_cache_iswa shared(*model, true, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q8_0,
+            false, false, false, false, 1024, 1, 16, cache_k.get(), nullptr, nullptr, [](int32_t il) { return il; });
+    GGML_ASSERT(shared.get_base()->get_k_storage(1) == owner.get_base()->get_k_storage(1));
+    GGML_ASSERT(shared.get_swa()->get_v_storage(0) == owner.get_swa()->get_v_storage(0));
+
+    // A window-only model still creates the base object, which has no layer storage.
+    model->hparams.is_swa_impl[1] = model->hparams.is_swa_impl[3] = true;
+    auto window = create(true);
+    GGML_ASSERT(dynamic_cast<llama_kv_cache_iswa &>(*window).get_base()->get_layer_ids().empty());
+
+    // A nominal window can also use one ordinary cache, or have no allocated SWA layers in this context.
+    llama_swa_cache_layout layout;
+    mem.swa_layout = &layout;
+    GGML_ASSERT(model->create_memory(mem, cparams) == nullptr);
+    GGML_ASSERT(layout.base.empty() && layout.swa.size() == 4);
+    std::unique_ptr<llama_model> hybrid(llama_model_create(LLM_ARCH_LFM2, llama_model_default_params()));
+    init_swa_model(*hybrid);
+    hybrid->hparams.causal_attn = true;
+    hybrid->hparams.is_recr_impl[0] = true;
+    layout = {};
+    GGML_ASSERT(hybrid->create_memory(mem, cparams) == nullptr);
+    GGML_ASSERT(layout.base.size() == 2 && layout.swa == std::vector<uint32_t>({2}));
+
+    std::unique_ptr<llama_model> moshi(llama_model_create(LLM_ARCH_MOSHI, llama_model_default_params()));
+    init_swa_model(*moshi);
+    layout = {};
+    GGML_ASSERT(moshi->create_memory(mem, cparams) == nullptr);
+    GGML_ASSERT(layout.base.empty() && layout.swa.empty());
+}
+
+static void test_swa_validation(std::string & errors) {
+    auto reject = [&](llama_model & model, const llama_context_params & params, const char * reason) {
+        errors.clear();
+        llama_context_ptr ctx(llama_init_from_model(&model, params));
+        GGML_ASSERT(!ctx);
+        GGML_ASSERT(errors.find(reason) != std::string::npos);
+    };
+
+    std::unique_ptr<llama_model> muse(llama_model_create(LLM_ARCH_MUSE_GLIMMER, llama_model_default_params()));
+    init_swa_model(*muse);
+    auto params = llama_context_default_params();
+    params.type_k_swa = static_cast<ggml_type>(GGML_TYPE_COUNT + 1);
+    reject(*muse, params, "invalid SWA K cache type");
+    params.type_k_swa = GGML_TYPE_F16;
+    params.type_v_swa = GGML_TYPE_Q8_0;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    reject(*muse, params, "quantized V cache requires flash_attn");
+
+    muse->hparams.n_embd_head_k_swa = 48;
+    params.type_k_swa = GGML_TYPE_Q4_1;
+    params.type_v_swa = GGML_TYPE_F16;
+    reject(*muse, params, "does not divide head");
+
+    for (const auto arch : {LLM_ARCH_DEEPSEEK4, LLM_ARCH_GLM_LOOP}) {
+        std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
+        init_swa_model(*model);
+        model->hparams.dsv4_compress_ratios[0] = 4;
+        params.type_k_swa = params.type_v_swa = GGML_TYPE_F32;
+        reject(*model, params, "concatenates the base and SWA KV tensors");
+    }
+
+    std::unique_ptr<llama_model> dflash(llama_model_create(LLM_ARCH_DFLASH, llama_model_default_params()));
+    init_swa_model(*dflash);
+    params.type_k_swa = params.type_v_swa = GGML_TYPE_F8_E4M3;
+    reject(*dflash, params, "FP8 cache is not supported for architecture");
 }
 
 int main() {
@@ -51,6 +215,8 @@ int main() {
     }
 
     llama_backend_init();
+
+    test_swa_storage();
 
     {
         std::string errors;
@@ -91,6 +257,7 @@ int main() {
             }
         }
 
+        test_swa_validation(errors);
         llama_log_set(nullptr, nullptr);
     }
 

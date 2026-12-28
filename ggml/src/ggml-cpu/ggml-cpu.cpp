@@ -757,6 +757,35 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+// The CPU support predicate does not check the conversion and dot-product traits used by these kernels.
+static bool ggml_backend_cpu_supports_kv_op(const ggml_tensor * node) {
+    const auto * src = node->src[0];
+    switch (node->op) {
+        case GGML_OP_FLASH_ATTN_EXT: {
+            const auto * k = ggml_get_type_traits_cpu(node->src[1]->type);
+            const auto v = node->src[2]->type;
+            return k->vec_dot && ggml_get_type_traits_cpu(k->vec_dot_type)->from_float &&
+                    (v == GGML_TYPE_F32 || ggml_get_type_traits(v)->to_float);
+        }
+        case GGML_OP_SET_ROWS:
+            return ggml_get_type_traits_cpu(node->type)->from_float != nullptr;
+        case GGML_OP_MUL_MAT:
+            return ggml_get_type_traits_cpu(src->type)->vec_dot != nullptr;
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+            if (src->type == node->type) {
+                return true;
+            }
+            if (ggml_is_quantized(src->type)) {
+                return node->type == GGML_TYPE_F32 && ggml_get_type_traits(src->type)->to_float;
+            }
+            return !ggml_is_quantized(node->type) || ggml_get_type_traits_cpu(node->type)->from_float;
+        default:
+            return true;
+    }
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -777,6 +806,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_is_numa") == 0) {
         return (void *)ggml_is_numa;
+    }
+    if (strcmp(name, "ggml_backend_cpu_supports_kv_op") == 0) {
+        return (void *)ggml_backend_cpu_supports_kv_op;
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;

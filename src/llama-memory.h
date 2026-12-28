@@ -15,10 +15,19 @@ class llama_batch_allocr;
 class llama_io_write_i;
 class llama_io_read_i;
 
+struct llama_swa_cache_layout {
+    std::vector<uint32_t> base;
+    std::vector<uint32_t> swa;
+    bool base_aux = false;
+    bool concatenate = false;
+};
+
 struct llama_memory_params {
     // kv cache
     ggml_type type_k;
     ggml_type type_v;
+    ggml_type type_k_swa;
+    ggml_type type_v_swa;
 
     // use full-size SWA cache
     bool swa_full;
@@ -29,6 +38,9 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // When set, the factory describes the separate SWA storage without allocating memory.
+    llama_swa_cache_layout * swa_layout = nullptr;
 };
 
 // the tensor contexts and backend buffers of a memory instance

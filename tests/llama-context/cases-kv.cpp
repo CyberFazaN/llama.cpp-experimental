@@ -6,6 +6,8 @@
 #include "test-util.h"
 
 #include "common.h"
+#include "fit.h"
+#include "speculative.h"
 
 #include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
 
@@ -852,6 +854,128 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+struct case_swa_types : ctx_test {
+    const char * name() const override { return "swa_types"; }
+
+    const char * description() const override {
+        return "separate SWA types persist across contexts, state, and paired fit";
+    }
+
+    std::string skip_reason(model_run & mr) const override {
+        char arch_name[64] = {};
+        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
+        const auto arch = llama_arch_from_string(arch_name);
+        return (arch == LLM_ARCH_MUSE_GLIMMER || arch == LLM_ARCH_GEMMA3) && llama_model_n_swa(mr.model) > 0
+                ? "" : "requires a Muse Glimmer or Gemma 3 model with separate SWA storage";
+    }
+
+    case_result run(model_run & mr) const override {
+        auto params = mr.params;
+        params.n_ctx = 512;
+        params.n_batch = 64;
+        params.n_ubatch = 32;
+        params.n_parallel = 1;
+        params.swa_full = false;
+        params.cache_type_k = params.cache_type_v = GGML_TYPE_F16;
+        params.cache_type_k_swa = params.cache_type_v_swa = GGML_TYPE_COUNT;
+
+        const auto draft_params = common_base_params_to_speculative(params);
+        const auto ctx_bytes = [](llama_context * ctx) {
+            size_t bytes = 0;
+            for (const auto & [_, data] : llama_get_memory_breakdown(ctx)) {
+                bytes += data.context;
+            }
+            return bytes;
+        };
+
+        ctx_opts target_opts;
+        target_opts.type_k_swa = GGML_TYPE_F32;
+        ctx_opts same_opts = target_opts;
+        same_opts.type_v_swa = GGML_TYPE_F16;
+
+        for (const bool draft_first : {false, true}) {
+            llama_context_ptr target;
+            llama_context_ptr draft;
+            if (draft_first) {
+                draft = make_ctx(mr.model, draft_params, {});
+                target = make_ctx(mr.model, params, target_opts);
+            } else {
+                target = make_ctx(mr.model, params, target_opts);
+                draft = make_ctx(mr.model, draft_params, {});
+            }
+
+            CTX_REQUIRE(target && draft, "failed to create independent target and draft contexts");
+            CTX_REQUIRE(ctx_bytes(target.get()) > ctx_bytes(draft.get()), "SWA override leaked into the draft");
+            const auto draft_id = llama_state_seq_compat_id(draft.get());
+            const auto target_id = llama_state_seq_compat_id(target.get());
+            CTX_REQUIRE(draft_id != target_id, "different SWA types have the same layout ID");
+
+            auto same = make_ctx(mr.model, params, same_opts);
+            CTX_REQUIRE(same && target_id == llama_state_seq_compat_id(same.get()), "explicit and inherited equal V types differ");
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+            CTX_REQUIRE(decode_gen(target.get(), n_vocab, 0, 0, 8), "prefill with separate SWA types failed");
+            std::vector<uint8_t> state(llama_state_seq_get_size(target.get(), 0));
+            CTX_REQUIRE(!state.empty() && llama_state_seq_get_data(target.get(), state.data(), state.size(), 0) == state.size(),
+                    "could not save split KV state");
+            CTX_REQUIRE(llama_state_seq_set_data(same.get(), state.data(), state.size(), 0) == state.size(),
+                    "could not restore matching split KV state");
+            CTX_REQUIRE(llama_state_seq_set_data(draft.get(), state.data(), state.size(), 0) == 0,
+                    "restored a snapshot with different SWA types");
+        }
+
+        if (llama_model_n_devices(mr.model) == 0) {
+            const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+            ctx_opts k_only;
+            k_only.type_k_swa = GGML_TYPE_Q8_0;
+            k_only.fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+            const auto dense = make_ctx(mr.model, params, k_only);
+            CTX_REQUIRE(dense && decode_gen(dense.get(), n_vocab, 0, 0, 8), "quantized SWA K failed without flash attention");
+
+            ctx_opts v_only;
+            v_only.type_v_swa = GGML_TYPE_Q8_0;
+            for (const auto fa : {LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_ENABLED}) {
+                auto flash_params = params;
+                flash_params.flash_attn_type = fa;
+                const auto flash = make_ctx(mr.model, flash_params, v_only);
+                CTX_REQUIRE(flash && decode_gen(flash.get(), n_vocab, 0, 0, 8), "quantized SWA V failed with flash attention");
+            }
+        }
+
+        // Exercise the same no-allocation measurement used by paired fit with an independent cache.
+        auto target_cparams = common_context_params_to_llama(params);
+        target_cparams.type_k_swa = target_opts.type_k_swa;
+        auto draft_cparams = common_context_params_to_llama(draft_params);
+        draft_cparams.n_ctx = target_cparams.n_ctx;
+        auto mparams = common_model_params_to_llama(params);
+        std::vector<ggml_backend_dev_t> devices;
+        uint32_t n_gpu_layers = 0;
+        uint32_t n_gpu_layers_skip = 0;
+        uint32_t n_ctx_train = 0;
+        uint32_t n_expert = 0;
+        common_fit_loaded estimated_target;
+        const auto measure = [&](const llama_context_params & cparams, common_fit_loaded * loaded) {
+            size_t bytes = 0;
+            for (const auto & device : common_get_device_memory_data({params.model.path}, &mparams, &cparams,
+                    devices, n_gpu_layers, n_gpu_layers_skip, n_ctx_train, n_expert, loaded, GGML_LOG_LEVEL_ERROR)) {
+                bytes += device.context;
+            }
+            return bytes;
+        };
+
+        const size_t fit_target = measure(target_cparams, &estimated_target);
+        draft_cparams.ctx_other = estimated_target.ctx.get();
+        const size_t fit_draft = measure(draft_cparams, nullptr);
+
+        const auto target = make_ctx(mr.model, params, target_opts);
+        const auto draft = make_ctx(mr.model, draft_params, {});
+        CTX_REQUIRE(target && draft, "failed to create allocation references");
+        CTX_REQUIRE(fit_target == ctx_bytes(target.get()) && fit_draft == ctx_bytes(draft.get()),
+                "paired fit and real cache memory differ");
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -869,6 +993,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_swa_types>());
 
     return cases;
 }
