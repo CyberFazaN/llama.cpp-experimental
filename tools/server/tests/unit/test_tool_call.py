@@ -307,6 +307,47 @@ def test_completion_without_tool_call_fast(template_name: str, n_predict: int, t
     do_test_completion_without_tool_call(server, n_predict, tools, tool_choice, stream=stream == CompletionMode.STREAMED)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_muse_bare_recipient_with_custom_grammar(stream: bool):
+    global server
+    server.jinja = True
+    server.chat_template_file = "../../../models/templates/muse-glimmer-1.5.jinja"
+    server.start()
+    output = " to=unlisted<|message|>Recovered. <|eom|><|start|>assistant to=user<|message|>Done."
+    request = {
+        "messages": [{"role": "user", "content": "Answer directly"}],
+        "tools": [TEST_TOOL],
+        "tool_choice": "none",
+        "reasoning_format": "auto",
+        "grammar": f"root ::= {json.dumps(output)}",
+        "max_tokens": 96,
+        "temperature": 0.0,
+        "stream": stream,
+    }
+
+    if stream:
+        content = []
+        finish_reasons = []
+        for chunk in server.make_stream_request("POST", "/v1/chat/completions", data=request):
+            for choice in chunk["choices"]:
+                delta = choice["delta"]
+                content.append(delta.get("content") or "")
+                assert not delta.get("reasoning_content")
+                assert not delta.get("tool_calls")
+                if choice["finish_reason"] is not None:
+                    finish_reasons.append(choice["finish_reason"])
+        assert "".join(content) == "Recovered. Done."
+        assert finish_reasons == ["stop"]
+    else:
+        response = server.make_request("POST", "/v1/chat/completions", data=request)
+        assert response.status_code == 200
+        choice = response.body["choices"][0]
+        assert choice["finish_reason"] == "stop"
+        assert choice["message"]["content"] == "Recovered. Done."
+        assert not choice["message"].get("reasoning_content")
+        assert not choice["message"].get("tool_calls")
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("stream", [CompletionMode.NORMAL, CompletionMode.STREAMED])
 @pytest.mark.parametrize("template_name,n_predict,tools,tool_choice", [

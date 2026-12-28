@@ -8063,6 +8063,34 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_grammar_rejection()
             .run();
 
+        const std::string bare_payload = "Grüße <other> and < |message|>. ";
+        tst.test(" to=special_function.more-2<|message|>" + bare_payload + "<|eom|>"
+                 "<|start|>assistant to=user<|message|>Done.")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content(bare_payload + "Done.")
+            .expect_grammar_rejection()
+            .run();
+
+        for (const std::string ending : { "", "<|eom|>", "<|eot|>" }) {
+            tst.test(" to=9.unlisted-name_<|message|>" + bare_payload + ending)
+                .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+                .expect_content(bare_payload)
+                .expect_grammar_rejection()
+                .run();
+        }
+
+        tst.test(" to=self<|message|>Thinking.<|eom|>"
+                 "<|start|>assistant to=commentary<|message|>Working. <|eom|>"
+                 "<|start|>assistant to=unlisted<|message|>Recovered. <|eom|>"
+                 "<|start|>assistant<|message|>Done.")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("Thinking.")
+            .expect_content("Working. Recovered. Done.")
+            .expect_grammar_rejection()
+            .run();
+
         // Commentary announces the work, then the tool call follows in the same generation
         tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
                  "<|start|>assistant to=commentary<|message|>Let me look that up.<|eom|>"

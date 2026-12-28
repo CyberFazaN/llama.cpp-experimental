@@ -95,9 +95,13 @@ common_chat_params muse_dialect::init(
             return start + p.content(p.rest());
         }
 
-        auto eot         = p.token("<|eot|>");
-        auto turn_end    = eom | eot;
-        auto turn_body   = p.until(parse_no_call ? turn_end | start_token | message : eom);
+        auto until_boundary = [&](const common_peg_parser & boundary) {
+            // Until stops before a partial delimiter. Wait there before the next rule checks the suffix.
+            return p.until(boundary) + p.gbnf(p.optional(p.negate(boundary)), "");
+        };
+        auto eot       = p.token("<|eot|>");
+        auto turn_end  = eom | eot;
+        auto turn_body = parse_no_call ? until_boundary(turn_end | start_token | message) : p.until(eom);
         if (extract_reasoning) {
             p.rule("analysis", p.literal(" to=self") + message + p.reasoning(turn_body) + eom);
         } else {
@@ -195,9 +199,37 @@ common_chat_params muse_dialect::init(
 
         const char * strict_rule = "no-call-turn";
         auto strict = p.rule(strict_rule, p.optional(start + analysis) + start + final_msg);
-        auto history = p.zero_or_more(start + aside) + start + final_msg;
-        // Keep the strict rule reachable for GBNF while accepting historical asides in PEG.
-        return p.gbnf((strict | history) + p.optional(turn_end) + p.end(), strict_rule);
+        auto finish = p.optional(turn_end) + p.end();
+        auto final_turn = start + final_msg + finish;
+
+        std::vector<common_peg_parser> reserved{
+            p.literal("self") + message, p.literal("commentary") + message, p.literal("user") + message,
+        };
+        if (has_tools) {
+            foreach_function(inputs.tools, [&](size_t, const json & tool) {
+                reserved.push_back(p.literal(tool.at("function").at("name").get<std::string>()) + message);
+            });
+        }
+
+        std::vector<common_peg_parser> body_ends{
+            turn_end, p.literal("<atem:"), p.literal("</atem:"),
+            p.token("<|patch|>"), p.token("<|video|>"), p.token("<|audio|>"),
+        };
+        for (const auto & piece : data.preserved_tokens) {
+            body_ends.push_back(p.token(piece));
+        }
+        for (const auto & [id, token] : inputs.specials.tokens) {
+            if (token.attr & LLAMA_TOKEN_ATTR_CONTROL) {
+                body_ends.push_back(p.token(token.text));
+            }
+        }
+        auto bare_recipient = start + p.literal(" to=") + p.negate(p.choice(reserved)) + p.chars("[A-Za-z0-9_.-]") + message;
+        auto recovered = bare_recipient + p.content(until_boundary(p.choice(body_ends))) +
+                         p.optional((eom + p.optional(final_turn)) | eot) + p.end();
+
+        // Keep the strict rule reachable for GBNF while PEG accepts historical asides and bare unknown text.
+        auto history = p.zero_or_more(start + aside) + (final_turn | recovered);
+        return p.gbnf((strict + finish) | history, strict_rule);
     });
 
     if (include_grammar) {
